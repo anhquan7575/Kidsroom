@@ -668,7 +668,11 @@ class Store:
 
     def reward_time(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
-        return self.remaining(now) + max(0, self.get("available_reward_seconds", 0))
+        return (
+            self.remaining(now)
+            + max(0, self.get("available_reward_seconds", 0))
+            + max(0, self.get("paused_reward_seconds", 0))
+        )
 
     def start_reward_time(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
@@ -676,10 +680,14 @@ class Store:
             remaining = max(0, math.ceil(self.get("free_until", 0) - now))
             if remaining:
                 return remaining
-            available = max(0, self.get("available_reward_seconds", 0))
+            available = (
+                max(0, self.get("available_reward_seconds", 0))
+                + max(0, self.get("paused_reward_seconds", 0))
+            )
             if available:
                 self._set("free_until", now + available)
                 self._set("available_reward_seconds", 0)
+                self._set("paused_reward_seconds", 0)
             return available
 
     def pause_reward_time(self, now: float | None = None) -> int:

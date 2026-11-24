@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import ctypes
 import logging
-from logging.handlers import RotatingFileHandler
-import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -19,6 +17,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+from kidsroom import storage
 from kidsroom.core import MAX_EXERCISE_ATTEMPTS, Store
 from kidsroom.exams import BUNDLED_EXAMS
 from kidsroom.runtime import external_dll_search
@@ -143,6 +142,7 @@ class LearningWindow(QMainWindow):
         self.start_button = button("Bắt đầu nhiệm vụ", self.start_exercise, actions)
         self.start_button.setObjectName("primary")
         self.use_computer_button = button("Sử dụng máy tính", self.use_computer, actions)
+        self.use_computer_button.setObjectName("useComputer")
         self.typing_button = button("Luyện đánh máy", self.start_typing, actions)
         self.cancel_typing_button = button("Dừng bài đánh máy", self.return_to_learning, actions)
         layout.addLayout(actions)
@@ -256,9 +256,15 @@ class LearningWindow(QMainWindow):
         if self.exercises:
             self.exercise_list.setCurrentRow(max(0, min(selected, len(self.exercises) - 1)))
         if reward_time:
-            self.message.setText(
-                "Em đang có thời gian thưởng. Bấm 'Sử dụng máy tính' để bắt đầu dùng nhé!"
-            )
+            if self.using_reward_time:
+                self.message.setText(
+                    "Em đang sử dụng thời gian thưởng. Bấm 'Quay lại màn hình học' "
+                    "để dừng và làm bài tiếp nhé!"
+                )
+            else:
+                self.message.setText(
+                    "Em đang có thời gian thưởng. Bấm 'Sử dụng máy tính' để bắt đầu dùng nhé!"
+                )
         else:
             self.message.setText(
                 "Chọn một nhiệm vụ bên dưới để bắt đầu nhé!" if self.exercises else
@@ -468,13 +474,7 @@ class LearningWindow(QMainWindow):
         self.tick()
 
     def announce_reward(self, minutes):
-        self.lock_screen()
-        remaining = self.store.reward_time()
-        self.update_reward_display(remaining)
-        self.message.setText(
-            f"Chúc mừng! Em được thưởng thêm {minutes} phút. "
-            "Bấm 'Sử dụng máy tính' để bắt đầu dùng thời gian thưởng."
-        )
+        self.use_computer()
         self.tray.showMessage("Hoàn thành bài tập", f"Em được thưởng thêm {minutes} phút!",
                               QSystemTrayIcon.MessageIcon.Information, 6000)
 
@@ -553,12 +553,8 @@ def main():
     if sys.platform != "win32":
         raise SystemExit("Kidsroom yêu cầu Windows 10 trở lên.")
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Kidsroom.Learning")
-    data_dir = Path(os.environ["LOCALAPPDATA"]) / "Kidsroom"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(data_dir / "app.log", maxBytes=1_000_000,
-                                  backupCount=3, encoding="utf-8")
-    logging.basicConfig(level=logging.INFO, handlers=[handler],
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    session_dir = storage.session_dir()
+    session_dir.mkdir(parents=True, exist_ok=True)
     app = QApplication(sys.argv)
     app.setApplicationName("Kidsroom")
     app.setQuitOnLastWindowClosed(False)
@@ -568,14 +564,17 @@ def main():
         LOG.critical("Unhandled application error", exc_info=(error_type, error, traceback))
         QMessageBox.critical(None, "Kidsroom - Lỗi", f"{error_type.__name__}: {error}")
     sys.excepthook = report_error
-    lock = QLockFile(str(data_dir / "agent.lock"))
+    lock = QLockFile(str(session_dir / "agent.lock"))
     lock.setStaleLockTime(0)
     # A service-launched agent may wait behind a manually started copy.
     # It takes over if that copy exits, instead of creating duplicate windows.
     waiting_logged = False
     while not lock.tryLock(0):
         if lock.error() != QLockFile.LockError.LockFailedError:
-            QMessageBox.critical(None, "Kidsroom", "Không thể tạo khóa phiên trong thư mục dữ liệu.")
+            QMessageBox.critical(
+                None, "Kidsroom",
+                f"Không thể tạo khóa phiên trong {session_dir}.",
+            )
             return
         if not waiting_logged:
             LOG.info("Another GUI owns this user session; waiting for its lock.")
@@ -583,7 +582,22 @@ def main():
         time.sleep(2)
     store = None
     try:
-        store = Store(data_dir / "data.sqlite3")
+        database = storage.resolve_database()
+        storage.configure_logging(database.parent)
+        while True:
+            try:
+                store = Store(database)
+                break
+            except (sqlite3.Error, OSError) as error:
+                LOG.exception("Cannot open the database at %s", database)
+                recovered = storage.recover_database(database, error)
+                if recovered is None:
+                    return
+                database = recovered
+                storage.configure_logging(database.parent)
+        storage.remember_database(database)
+        LOG.info("Using database %s", database)
+        data_dir = database.parent
         try:
             imported = store.seed_exams(BUNDLED_EXAMS)
             if imported:

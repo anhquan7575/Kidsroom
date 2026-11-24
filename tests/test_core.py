@@ -228,6 +228,16 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.remaining(self.now + 600), 1380)
         self.assertEqual(self.store.get("paused_reward_seconds"), 0)
 
+    def test_paused_reward_can_be_resumed_without_earning_another_reward(self):
+        self.store.submit(self.exercise_id, [1, "Hanoi"], self.now)
+        self.store.start_reward_time(self.now)
+        self.assertEqual(self.store.pause_reward_time(self.now + 60), 840)
+        self.assertEqual(self.store.reward_time(self.now + 60), 840)
+
+        self.assertEqual(self.store.start_reward_time(self.now + 120), 840)
+        self.assertEqual(self.store.remaining(self.now + 120), 840)
+        self.assertEqual(self.store.get("paused_reward_seconds"), 0)
+
     def test_hidden_exercise_cannot_be_submitted(self):
         self.store.set_visible(self.exercise_id, False)
         self.assertEqual(self.store.exercises(True), [])

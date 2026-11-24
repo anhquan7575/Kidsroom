@@ -3,20 +3,29 @@ KIDSROOM - WINDOWS 10/11 64-BIT
 CHAY NGAY (khong can cai Python):
 1. Giai nen toan bo ZIP ra mot thu muc.
 2. Nhan dup Kidsroom.exe.
-3. Cha me dat mat khau va them de bai.
-4. Muon thoat: Cha me - Quan ly -> Thoat giao dien.
+3. Lan dau, chon noi luu tep du lieu (mac dinh %LOCALAPPDATA%\Kidsroom\data.sqlite3).
+   Thu muc do chua luon storage.json, app.log va templates nen sao luu chi can chep 1 thu muc.
+   Chap nhan mac dinh neu khong can doi; nen chon o dia co dinh, khong dung USB.
+4. Cha me dat mat khau va them de bai.
+5. Muon thoat: Cha me - Quan ly -> Thoat giao dien.
 
 KHONG tach file EXE khoi thu muc _internal.
 Ban chay truc tiep chua co service tu khoi dong khi Windows dang nhap.
 
 CAI SERVICE (tuy chon, can Administrator):
-Mo PowerShell Run as Administrator tai thu muc nay, chay:
+Cach nhanh: mo Kidsroom.exe -> Cha me - Quan ly -> nhap mat khau ->
+bam "Cai dat service" (nhap tai khoan Windows cua tre) roi "Khoi dong service".
+Cung hang nut co "Go service" va "Dung service va thoat".
+
+Hoac mo PowerShell Run as Administrator tai thu muc nay, chay:
 .\Install-Service.ps1 -ChildAccount "$env:COMPUTERNAME\hocsinh"
 Thay hocsinh bang ten tai khoan Windows cua tre.
 Script sao chep vao Program Files va cai service, nhung CHUA khoi dong service.
 Thiet lap trong tai khoan tre truoc khi reboot, sau do: Start-Service Kidsroom
 
 DUNG / GO SERVICE:
+Trong GUI: "Dung service va thoat", sau do "Go service".
+Hoac tu PowerShell Administrator:
 Stop-Service Kidsroom
 Vao quan ly trong GUI, thoat giao dien, sau do:
 & "C:\Program Files\Kidsroom\KidsroomService.exe" remove

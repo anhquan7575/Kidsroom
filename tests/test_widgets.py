@@ -3,7 +3,6 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import json
 import sqlite3
-import sys
 import tempfile
 import time
 import unittest
@@ -13,7 +12,7 @@ from unittest.mock import MagicMock, patch
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication, QDialog, QDialogButtonBox, QLabel, QMessageBox, QPushButton, QScrollArea,
-    QTabWidget,
+    QTabWidget, QWidget,
 )
 
 from kidsroom.app import LearningWindow, Shield
@@ -21,6 +20,14 @@ from kidsroom.core import Store
 from kidsroom.theme import apply_theme
 from kidsroom.vision import VisionWorker
 from kidsroom.widgets import ExerciseDialog, ParentDialog, QuestionEditor
+
+
+class ShutdownSpy(QWidget):
+    """A real window that also records shutdown(), like the learning window."""
+
+    def __init__(self):
+        super().__init__()
+        self.shutdown = MagicMock()
 
 
 class WidgetTests(unittest.TestCase):
@@ -37,6 +44,10 @@ class WidgetTests(unittest.TestCase):
         self.questions = [{"kind": "short", "prompt": "2+2?", "accepted": ["4"]}]
         self.exercise_id = self.store.save_exercise("Math", "Math", True, 15, self.questions)
         self.widgets = []
+        # Never touch the real Service Control Manager from a GUI test.
+        state = patch("kidsroom.service_control.state", return_value=None)
+        state.start()
+        self.addCleanup(state.stop)
 
     def tearDown(self):
         for widget in self.widgets:
@@ -158,51 +169,167 @@ class WidgetTests(unittest.TestCase):
         self.assertFalse(dialog.approve_review_button.isEnabled())
         self.assertGreater(self.store.reward_time(), 1195)
 
-    def test_parent_can_stop_service_with_admin_elevation(self):
+    def test_service_buttons_offer_install_remove_start_and_stop(self):
         dialog = self.keep(ParentDialog(None, self.store, self.root))
         dialog.resize(1000, 700)
         dialog.show()
         self.app.processEvents()
-        stop_button = next(
-            item for item in dialog.findChildren(QPushButton)
-            if item.text().startswith("Dừng Kidsroom Service")
-        )
-        self.assertTrue(dialog.rect().contains(stop_button.geometry()))
-        with patch(
-            "kidsroom.widgets.QMessageBox.question",
-            return_value=QMessageBox.StandardButton.No,
-        ), patch("kidsroom.widgets.win32api.ShellExecute") as launch:
-            dialog.stop_service()
-        launch.assert_not_called()
+        buttons = {item.text(): item for item in dialog.findChildren(QPushButton)}
+        for label in ("Cài đặt service", "Gỡ service", "Khởi động service",
+                      "Dừng service và thoát"):
+            self.assertIn(label, buttons)
+            self.assertTrue(dialog.rect().contains(buttons[label].geometry()))
+        self.assertIn("chưa cài đặt", dialog.service_status.text())
+        self.assertTrue(dialog.install_service_button.isEnabled())
+        self.assertFalse(dialog.remove_service_button.isEnabled())
+        self.assertFalse(dialog.start_service_button.isEnabled())
+        self.assertFalse(dialog.stop_service_button.isEnabled())
+
+    def test_service_status_disables_actions_that_do_not_apply(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="running"):
+            dialog.refresh_service_status()
+        self.assertIn("đang chạy", dialog.service_status.text())
+        self.assertFalse(dialog.install_service_button.isEnabled())
+        self.assertFalse(dialog.start_service_button.isEnabled())
+        self.assertTrue(dialog.remove_service_button.isEnabled())
+        self.assertTrue(dialog.stop_service_button.isEnabled())
+        with patch("kidsroom.service_control.state", return_value="stopped"):
+            dialog.refresh_service_status()
+        self.assertTrue(dialog.start_service_button.isEnabled())
+        self.assertIn("đã dừng", dialog.service_status.text())
+
+    def test_parent_installs_service_with_elevation_and_child_account(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
         with patch(
             "kidsroom.widgets.QMessageBox.question",
             return_value=QMessageBox.StandardButton.Yes,
-        ), patch("kidsroom.widgets.win32api.ShellExecute", return_value=33) as launch, \
-                patch("kidsroom.widgets.QMessageBox.information") as message:
-            dialog.stop_service()
-        self.assertEqual(launch.call_args.args[1], "runas")
-        self.assertEqual(launch.call_args.args[2], sys.executable)
-        self.assertEqual(launch.call_args.args[3], "-I -m kidsroom.service stop")
-        message.assert_called_once()
-        self.assertTrue(dialog.exit_requested)
+        ), patch(
+            "kidsroom.widgets.QInputDialog.getText",
+            return_value=(r"TENMAY\hocsinh", True),
+        ) as ask, patch(
+            "kidsroom.service_control.validate_account", return_value=r"TENMAY\hocsinh"
+        ) as validate, patch(
+            "kidsroom.service_control.protected_location", return_value=True
+        ), patch(
+            "kidsroom.service_control.launch", return_value=True
+        ) as launch, patch("kidsroom.widgets.QMessageBox.information") as message:
+            dialog.install_service()
+        ask.assert_called_once()
+        validate.assert_called_once_with(r"TENMAY\hocsinh")
+        launch.assert_called_once_with("install", r"TENMAY\hocsinh")
+        self.assertEqual(message.call_args.args[1], "Đã cài đặt service")
+        self.assertFalse(dialog.exit_requested)
 
-    def test_parent_uses_bundled_service_executable_when_frozen(self):
-        executable = self.root / "Kidsroom.exe"
-        service_executable = self.root / "KidsroomService.exe"
-        executable.touch()
-        service_executable.touch()
+    def test_parent_install_does_nothing_without_confirmation(self):
         dialog = self.keep(ParentDialog(None, self.store, self.root))
-        with patch.object(sys, "frozen", True, create=True), \
-                patch.object(sys, "executable", str(executable)), \
+        with patch(
+            "kidsroom.widgets.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.No,
+        ), patch("kidsroom.widgets.QInputDialog.getText") as ask, \
+                patch("kidsroom.service_control.launch") as launch:
+            dialog.install_service()
+        ask.assert_not_called()
+        launch.assert_not_called()
+
+    def test_parent_install_reports_existing_service(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="running"), \
+                patch("kidsroom.service_control.launch") as launch, \
+                patch("kidsroom.widgets.QMessageBox.information") as message:
+            dialog.install_service()
+        launch.assert_not_called()
+        self.assertIn("đã được cài đặt", message.call_args.args[2])
+
+    def test_parent_install_refuses_unprotected_folder(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch(
+            "kidsroom.widgets.QMessageBox.question",
+            side_effect=[QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No],
+        ) as question, patch(
+            "kidsroom.widgets.QInputDialog.getText",
+            return_value=(r"TENMAY\hocsinh", True),
+        ), patch(
+            "kidsroom.service_control.validate_account", return_value=r"TENMAY\hocsinh"
+        ), patch(
+            "kidsroom.service_control.protected_location", return_value=False
+        ), patch("kidsroom.service_control.launch") as launch:
+            dialog.install_service()
+        self.assertEqual(question.call_count, 2)
+        self.assertEqual(question.call_args.args[1], "Thư mục chưa được bảo vệ")
+        launch.assert_not_called()
+
+    def test_parent_removes_service_with_elevation(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="stopped"), \
                 patch(
                     "kidsroom.widgets.QMessageBox.question",
                     return_value=QMessageBox.StandardButton.Yes,
-                ), patch("kidsroom.widgets.win32api.ShellExecute", return_value=33) as launch, \
+                ), patch(
+                    "kidsroom.service_control.launch", return_value=True
+                ) as launch, patch("kidsroom.widgets.QMessageBox.information") as message:
+            dialog.remove_service()
+        launch.assert_called_once_with("remove", "")
+        self.assertEqual(message.call_args.args[1], "Đã gỡ service")
+        self.assertFalse(dialog.exit_requested)
+
+    def test_parent_remove_without_service_explains_and_does_not_elevate(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.launch") as launch, \
+                patch("kidsroom.widgets.QMessageBox.information") as message:
+            dialog.remove_service()
+        launch.assert_not_called()
+        self.assertEqual(message.call_args.args[1], "Service chưa cài đặt")
+
+    def test_parent_starts_service_with_elevation(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="stopped"), \
+                patch(
+                    "kidsroom.widgets.QMessageBox.question",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ), patch(
+                    "kidsroom.service_control.launch", return_value=True
+                ) as launch, patch("kidsroom.widgets.QMessageBox.information") as message:
+            dialog.start_service()
+        launch.assert_called_once_with("start", "")
+        self.assertEqual(message.call_args.args[1], "Service đã chạy")
+
+    def test_parent_stops_service_and_closes_program(self):
+        parent_window = self.keep(ShutdownSpy())
+        dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="running"), \
+                patch(
+                    "kidsroom.widgets.QMessageBox.question",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ), patch(
+                    "kidsroom.service_control.launch", return_value=True
+                ) as launch, patch("kidsroom.widgets.QMessageBox.information"):
+            dialog.stop_service()
+        launch.assert_called_once_with("stop", "")
+        self.assertTrue(dialog.exit_requested)
+        parent_window.shutdown.assert_called_once()
+
+    def test_parent_stop_keeps_program_running_when_service_stays_up(self):
+        parent_window = self.keep(ShutdownSpy())
+        dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
+        with patch("kidsroom.service_control.state", return_value="running"), \
+                patch(
+                    "kidsroom.widgets.QMessageBox.question",
+                    return_value=QMessageBox.StandardButton.Yes,
+                ), patch("kidsroom.service_control.launch", return_value=False), \
+                patch("kidsroom.widgets.QMessageBox.warning") as warning:
+            dialog.stop_service()
+        warning.assert_called_once()
+        self.assertFalse(dialog.exit_requested)
+        parent_window.shutdown.assert_not_called()
+
+    def test_parent_stop_without_service_does_not_close_program(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        with patch("kidsroom.service_control.launch") as launch, \
                 patch("kidsroom.widgets.QMessageBox.information"):
             dialog.stop_service()
-        self.assertEqual(launch.call_args.args[2], str(service_executable))
-        self.assertEqual(launch.call_args.args[3], "stop")
-        self.assertTrue(dialog.exit_requested)
+        launch.assert_not_called()
+        self.assertFalse(dialog.exit_requested)
 
     def test_parent_imports_exam_from_pasted_json(self):
         dialog = self.keep(ParentDialog(None, self.store, self.root))
@@ -233,7 +360,7 @@ class WidgetTests(unittest.TestCase):
         self.assertIn("3^5", pasted["questions"][0]["accepted"])
 
     def test_parent_close_application_button_and_shutdown(self):
-        parent_window = MagicMock()
+        parent_window = self.keep(ShutdownSpy())
         dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
         dialog.resize(1000, 700)
         dialog.show()
@@ -348,8 +475,14 @@ class WidgetTests(unittest.TestCase):
         second = self.store.save_exercise("English", "English", True, 15, self.questions)
         now = time.time()
         self.store.submit(self.exercise_id, ["4"], now)
-        self.store.start_reward_time(now)
         window = self.keep(LearningWindow(self.store, self.root))
+        with patch("kidsroom.core.time.time", return_value=now), \
+                patch.object(window.tray, "showMessage"):
+            window.announce_reward(15)
+        self.assertFalse(window.isVisible())
+        self.assertTrue(window.panel.isVisible())
+        self.assertTrue(window.using_reward_time)
+        self.assertEqual(self.store.remaining(now), 900)
         with patch("kidsroom.core.time.time", return_value=now + 120):
             window.return_to_learning()
         self.assertEqual(self.store.remaining(now + 120), 0)
@@ -359,6 +492,21 @@ class WidgetTests(unittest.TestCase):
         self.assertEqual(self.store.reward_time(now + 600), 1680)
         self.store.start_reward_time(now + 600)
         self.assertEqual(self.store.remaining(now + 600), 1680)
+
+    def test_use_computer_resumes_paused_reward_time(self):
+        now = time.time()
+        self.store.submit(self.exercise_id, ["4"], now)
+        self.store.start_reward_time(now)
+        self.store.pause_reward_time(now + 60)
+        window = self.keep(LearningWindow(self.store, self.root))
+
+        with patch("kidsroom.core.time.time", return_value=now + 120):
+            window.use_computer_button.click()
+
+        self.assertFalse(window.isVisible())
+        self.assertTrue(window.panel.isVisible())
+        self.assertTrue(window.using_reward_time)
+        self.assertEqual(self.store.remaining(now + 120), 840)
 
     def test_parent_management_releases_desktop_and_restores_topmost(self):
         window = self.keep(LearningWindow(self.store, self.root))

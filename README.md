@@ -13,7 +13,7 @@ Giữ nguyên file EXE và thư mục `_internal` bên cạnh nhau; không chỉ
 
 Bản phát hành gồm:
 
-- `Kidsroom.exe`: giao diện học sinh và cha mẹ.
+- `Kidsroom.exe`: giao diện học sinh và cha mẹ. 
 - `KidsroomService.exe`: service nền và công cụ quản lý service.
 - `_internal`: Python và các thư viện đã đóng gói.
 - `licenses`, `THIRD-PARTY-NOTICES.txt`: giấy phép và thông báo của thư viện đi kèm.
@@ -105,7 +105,7 @@ Chế độ này dùng Qt offscreen và cơ sở dữ liệu tạm; không chụ
 - Trong giao diện cha mẹ có nút **Đóng chương trình** để đóng hoàn toàn ứng dụng và tắt tiến trình `Kidsroom.exe`, cùng nút **Dừng Kidsroom Service** (yêu cầu quyền quản trị qua Windows để dừng service `KidsroomService.exe` và tắt toàn bộ chương trình).
 - Các mức thưởng riêng vẫn được lưu trong đề và JSON, nhưng không áp dụng sau khi lưu mức thưởng chung. Bài tự luận đã nộp giữ số phút tại thời điểm nộp; thời gian đã cấp và số lượt đã dùng không bị thay đổi.
 - Mỗi đề có tối đa 2 lượt nộp trong một vòng. Nếu chưa đạt 50%, trẻ không nhận thưởng, dùng hết lượt của đề đó và phải chuyển sang đề khác. Sau khi mọi đề đang hiển thị đều được nộp đủ 2 lượt, lượt làm đề trở về 0 để bắt đầu vòng mới. Hết số lượt thưởng trong ngày thì không cấp thưởng thêm, dù vẫn còn đề.
-- Thời gian thưởng hiện có được hiển thị trên màn hình học. Trẻ bấm **Sử dụng máy tính** để bắt đầu đếm giờ và mở cửa sổ **Giờ khám phá**; nếu đã hết thời gian, chương trình nhắc trẻ làm bài tập để nhận thưởng. Cửa sổ này là cửa sổ thường, không topmost để không che ứng dụng khác. Bấm **Quay lại màn hình học** sẽ dừng đồng hồ và giữ phần thời gian còn lại; phần này được cộng vào lần thưởng kế tiếp. Thời gian đã bắt đầu sử dụng được lưu trong SQLite và vẫn trôi khi máy ngủ hoặc tắt.
+- Khi hoàn thành nhiệm vụ và nhận thưởng, thời gian bắt đầu đếm ngay, màn hình học topmost ẩn để trẻ sử dụng máy tính; trẻ cũng có thể bấm **Sử dụng máy tính** bất cứ lúc nào khi còn thời gian thưởng. Cửa sổ **Giờ khám phá** là cửa sổ thường, không topmost để không che ứng dụng khác. Bấm **Quay lại màn hình học** sẽ dừng đồng hồ và giữ phần thời gian còn lại để tiếp tục làm bài; phần này được cộng vào lần thưởng kế tiếp. Trẻ có thể chuyển qua lại giữa làm bài và sử dụng máy tính khi còn thời gian thưởng. Nếu đã hết thời gian, chương trình nhắc trẻ làm bài tập để nhận thưởng. Thời gian đã bắt đầu sử dụng được lưu trong SQLite và vẫn trôi khi máy ngủ hoặc tắt.
 - Windows Service chạy nền dưới LocalSystem, giám sát mỗi 2 giây và khởi động lại giao diện nếu tiến trình kết thúc.
 - Không có máy chủ, tài khoản trực tuyến hay tải ảnh/nội dung học lên mạng. Ảnh chụp dùng nhận diện chỉ tồn tại trong bộ nhớ.
 

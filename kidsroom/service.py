@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pywintypes
 import servicemanager
@@ -19,9 +20,15 @@ import win32serviceutil
 import win32ts
 import winreg
 
+from kidsroom import service_control
+from kidsroom.service_control import SERVICE_NAME
 
-SERVICE_NAME = "Kidsroom"
+
 REGISTRY_PATH = rf"SYSTEM\CurrentControlSet\Services\{SERVICE_NAME}\Parameters"
+CLASS_STRING = "kidsroom.service.KidsroomService"
+ERROR_SERVICE_NOT_ACTIVE = 1062
+#: How long one helper action waits for the SCM before reporting a failure.
+ACTION_TIMEOUT = 15.0
 
 
 def agent_executable() -> Path:
@@ -131,6 +138,128 @@ class KidsroomService(win32serviceutil.ServiceFramework):
             servicemanager.LogInfoMsg("Kidsroom service stopped; GUI processes were not terminated.")
 
 
+def wait_for(state, timeout: float = ACTION_TIMEOUT) -> bool:
+    """Poll the SCM until ``state`` is visible; False when it never arrived."""
+    deadline = time.monotonic() + timeout
+    while True:
+        current = service_control.state()
+        if current == state:
+            return True
+        if current in {"stopped", None} and state not in {"stopped", None}:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+
+
+def install_service(child_account: str) -> None:
+    """Register the service for automatic start and bind the child account.
+
+    Only the elevated helper runs this. A failure must leave the machine the way
+    it was, so an installation that cannot be configured is removed again.
+    """
+    agent = agent_executable()
+    if not agent.is_file():
+        raise FileNotFoundError(f"Không tìm thấy giao diện Kidsroom: {agent}")
+    current = service_control.state()
+    if current is not None:
+        raise RuntimeError(
+            f"Service {SERVICE_NAME} đã tồn tại ({service_control.describe(current)}). "
+            "Hãy gỡ service trước khi cài lại."
+        )
+    win32serviceutil.InstallService(
+        pythonClassString=CLASS_STRING,
+        serviceName=SERVICE_NAME,
+        displayName=KidsroomService._svc_display_name_,
+        startType=win32service.SERVICE_AUTO_START,
+        exeName=sys.executable,
+        exeArgs=KidsroomService._exe_args_,
+        description=KidsroomService._svc_description_,
+    )
+    try:
+        configure_account(child_account)
+    except Exception:
+        # Never leave a service behind that can never start, but keep the
+        # original error: it is what the parent needs to read.
+        try:
+            win32serviceutil.RemoveService(SERVICE_NAME)
+        except pywintypes.error as cleanup_error:
+            print(f"Không gỡ lại được service: {cleanup_error}", file=sys.stderr)
+        raise
+
+
+def remove_service() -> None:
+    """Stop and unregister the service; the program files and data stay."""
+    if service_control.state() is None:
+        raise RuntimeError(f"Service {SERVICE_NAME} chưa được cài đặt.")
+    try:
+        win32serviceutil.StopService(SERVICE_NAME)
+    except pywintypes.error as error:
+        if error.winerror != ERROR_SERVICE_NOT_ACTIVE:
+            raise
+    if not wait_for("stopped"):
+        raise RuntimeError(
+            f"Service {SERVICE_NAME} chưa dừng được nên chưa gỡ. Hãy thử lại sau."
+        )
+    win32serviceutil.RemoveService(SERVICE_NAME)
+    if not wait_for(None):
+        raise RuntimeError(f"Windows chưa gỡ xong service {SERVICE_NAME}. Hãy thử lại sau.")
+
+
+def start_service() -> None:
+    """Start the service; it opens the GUI in the child's console session."""
+    current = service_control.state()
+    if current is None:
+        raise RuntimeError(f"Service {SERVICE_NAME} chưa được cài đặt.")
+    if current == "running":
+        return
+    win32serviceutil.StartService(SERVICE_NAME)
+    if not wait_for("running"):
+        raise RuntimeError(
+            "Service không khởi động được. Kiểm tra Event Viewer → Windows Logs → "
+            "Application, và cài lại service nếu chưa cấu hình tài khoản trẻ."
+        )
+
+
+def stop_service() -> None:
+    """Stop the service; the GUI processes it started keep running."""
+    current = service_control.state()
+    if current is None:
+        raise RuntimeError(f"Service {SERVICE_NAME} chưa được cài đặt.")
+    if current == "stopped":
+        return
+    win32serviceutil.StopService(SERVICE_NAME)
+    if not wait_for("stopped"):
+        raise RuntimeError(f"Service {SERVICE_NAME} chưa dừng được. Hãy thử lại sau.")
+
+
+def run_control_command(arguments: list[str]) -> int:
+    """Run one service action requested by the parent GUI.
+
+    The GUI cannot read this console window, so every outcome is one short line
+    plus a non-zero exit code.
+    """
+    action = arguments[0]
+    expected = 2 if action == "setup" else 1
+    if len(arguments) != expected:
+        print(f"Lệnh {action} cần {expected - 1} tham số. Xem README.md.", file=sys.stderr)
+        return 2
+    try:
+        if action == "setup":
+            install_service(arguments[1])
+        elif action == "remove":
+            remove_service()
+        elif action == "start":
+            start_service()
+        else:
+            stop_service()
+    except Exception as error:
+        print(f"{type(error).__name__}: {error}", file=sys.stderr)
+        return 1
+    print("OK")
+    return 0
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "host":
         servicemanager.Initialize()
@@ -140,9 +269,11 @@ def main():
         if len(sys.argv) != 3:
             raise SystemExit('Usage: python -m kidsroom.service configure "COMPUTER\\child"')
         configure_account(sys.argv[2])
+    elif len(sys.argv) >= 2 and sys.argv[1] in {"setup", "remove", "start", "stop"}:
+        raise SystemExit(run_control_command(sys.argv[1:]))
     else:
         raise SystemExit(win32serviceutil.HandleCommandLine(
-            KidsroomService, serviceClassString="kidsroom.service.KidsroomService"
+            KidsroomService, serviceClassString=CLASS_STRING
         ))
 
 

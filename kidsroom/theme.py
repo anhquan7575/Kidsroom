@@ -74,6 +74,8 @@ def apply_theme(app: QApplication) -> None:
             background: #6656d9; border-color: #8d7eec; color: white;
         }
         QPushButton#primary:hover { background: #7967ec; }
+        QPushButton#useComputer { color: #ffb454; }
+        QPushButton#useComputer:disabled { color: #8390a6; }
         QPushButton#danger { color: #ffbccb; border-color: #855064; }
         QPushButton:disabled {
             background: #1b2435; border-color: #303c50; color: #8390a6;

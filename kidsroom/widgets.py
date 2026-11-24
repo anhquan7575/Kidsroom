@@ -10,18 +10,17 @@ import sys
 
 import cv2
 import pywintypes
-import win32api
-import win32con
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton, QScrollArea,
-    QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton,
+    QScrollArea, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
+from kidsroom import service_control
 from kidsroom.core import MAX_EXERCISE_ATTEMPTS, Store, validate_questions
 from kidsroom.vision import load_template
 
@@ -369,12 +368,7 @@ class ParentDialog(QDialog):
         self.build_settings(tabs)
         self.build_exercises(tabs)
         self.build_review(tabs)
-        service_actions = QHBoxLayout()
-        button(
-            "Dừng Kidsroom Service (cần quyền quản trị)", self.stop_service, service_actions
-        ).setObjectName("danger")
-        service_actions.addStretch()
-        layout.addLayout(service_actions)
+        self.build_service_actions(layout)
         bottom = QHBoxLayout()
         button("Thu hồi thời gian thưởng", self.revoke, bottom).setObjectName("danger")
         button("Đổi mật khẩu", self.change_password, bottom)
@@ -741,36 +735,192 @@ class ParentDialog(QDialog):
             self.store.set_password(password)
             QMessageBox.information(self, "Đã lưu", "Mật khẩu đã được thay đổi.")
 
+    def build_service_actions(self, layout):
+        row = QHBoxLayout()
+        self.service_status = QLabel()
+        self.service_status.setObjectName("hint")
+        self.service_status.setToolTip(
+            "Service KidsroomService.exe chạy nền dưới quyền LocalSystem và mở màn hình "
+            "học khi tài khoản trẻ đăng nhập. Mọi thao tác bên dưới cần quyền quản trị Windows."
+        )
+        row.addWidget(self.service_status, 1)
+        self.install_service_button = button("Cài đặt service", self.install_service, row)
+        self.install_service_button.setToolTip(
+            "Đăng ký KidsroomService.exe để tự khởi động cùng Windows và chọn tài khoản trẻ."
+        )
+        self.remove_service_button = button("Gỡ service", self.remove_service, row)
+        self.remove_service_button.setObjectName("danger")
+        self.remove_service_button.setToolTip(
+            "Dừng và gỡ đăng ký service; dữ liệu học tập vẫn được giữ nguyên."
+        )
+        self.start_service_button = button("Khởi động service", self.start_service, row)
+        self.stop_service_button = button("Dừng service và thoát", self.stop_service, row)
+        self.stop_service_button.setObjectName("danger")
+        layout.addLayout(row)
+        self.service_timer = QTimer(self)
+        self.service_timer.setInterval(3000)
+        self.service_timer.timeout.connect(self.refresh_service_status)
+        self.service_timer.start()
+        self.refresh_service_status()
+
+    def current_service_state(self):
+        try:
+            return service_control.state()
+        except (pywintypes.error, OSError):
+            LOG.exception("Cannot read the Kidsroom service state")
+            return "unknown"
+
+    def refresh_service_status(self):
+        self.service_state = self.current_service_state()
+        self.service_status.setText(
+            f"Service: {service_control.describe(self.service_state)}"
+        )
+        self.install_service_button.setEnabled(self.service_state is None)
+        self.remove_service_button.setEnabled(self.service_state is not None)
+        self.start_service_button.setEnabled(self.service_state in {"stopped", "paused"})
+        self.stop_service_button.setEnabled(self.service_state is not None)
+
+    def confirm(self, title, text):
+        return QMessageBox.question(
+            self, title, text
+        ) == QMessageBox.StandardButton.Yes
+
+    def run_service_action(self, action: str, account: str = "") -> bool:
+        """Run one elevated action and tell the parent whether it took effect."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            done = service_control.launch(action, account)
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.refresh_service_status()
+        if not done:
+            QMessageBox.warning(
+                self, "Chưa xác nhận được",
+                f"Chưa xác nhận được thao tác {service_control.LABELS[action]}.\n"
+                "Có thể bạn đã hủy yêu cầu quyền quản trị của Windows, hoặc service "
+                "chưa kịp đổi trạng thái.\n"
+                f"Trạng thái hiện tại: {service_control.describe(self.service_state)}.",
+            )
+        return done
+
+    @guarded
+    def install_service(self):
+        current = self.current_service_state()
+        if current is not None:
+            QMessageBox.information(
+                self, "Service đã được cài đặt",
+                f"Service Kidsroom đã được cài đặt ({service_control.describe(current)}).\n"
+                "Hãy dùng nút 'Khởi động service' hoặc 'Gỡ service'.",
+            )
+            self.refresh_service_status()
+            return
+        if not self.confirm(
+            "Cài đặt Kidsroom Service",
+            "Windows sẽ yêu cầu quyền quản trị để đăng ký KidsroomService.exe.\n"
+            "Service tự khởi động cùng máy và mở màn hình học khi tài khoản trẻ đăng nhập.\n\n"
+            "Tiếp tục?",
+        ):
+            return
+        account, accepted = QInputDialog.getText(
+            self, "Tài khoản Windows của trẻ",
+            "Tài khoản Windows của trẻ (ví dụ TENMAY\\hocsinh):",
+            QLineEdit.EchoMode.Normal, service_control.default_account(),
+        )
+        if not accepted:
+            return
+        account = service_control.validate_account(account)
+        if not service_control.protected_location() and not self.confirm(
+            "Thư mục chưa được bảo vệ",
+            f"Chương trình đang chạy từ:\n{Path(sys.executable).parent}\n\n"
+            "Service chạy dưới quyền LocalSystem, nên đặt chương trình trong thư mục mà "
+            "tài khoản trẻ không sửa được, ví dụ C:\\Program Files\\Kidsroom.\n\n"
+            "Vẫn cài đặt từ thư mục này?",
+        ):
+            return
+        if self.run_service_action("install", account):
+            QMessageBox.information(
+                self, "Đã cài đặt service",
+                f"Service Kidsroom đã được cài đặt cho tài khoản {account}.\n"
+                "Bấm 'Khởi động service' để chạy ngay, hoặc để Windows tự khởi động "
+                "service ở lần đăng nhập sau.",
+            )
+
+    @guarded
+    def remove_service(self):
+        current = self.current_service_state()
+        if current is None:
+            QMessageBox.information(
+                self, "Service chưa cài đặt",
+                "Service Kidsroom chưa được cài đặt nên không có gì để gỡ.",
+            )
+            self.refresh_service_status()
+            return
+        if not self.confirm(
+            "Gỡ Kidsroom Service",
+            "Windows sẽ yêu cầu quyền quản trị để dừng và gỡ service KidsroomService.exe.\n"
+            "Sau khi gỡ, màn hình học không còn tự mở khi trẻ đăng nhập.\n"
+            "Tệp dữ liệu học tập vẫn được giữ nguyên ở nơi đã chọn.\n\n"
+            "Tiếp tục?",
+        ):
+            return
+        if self.run_service_action("remove"):
+            QMessageBox.information(
+                self, "Đã gỡ service",
+                "Service Kidsroom đã được gỡ và dữ liệu học tập vẫn còn nguyên.\n"
+                "Có thể xóa thư mục cài đặt nếu không còn dùng chương trình.",
+            )
+
+    @guarded
+    def start_service(self):
+        current = self.current_service_state()
+        if current is None:
+            QMessageBox.information(
+                self, "Service chưa cài đặt",
+                "Service Kidsroom chưa được cài đặt. Hãy bấm 'Cài đặt service' trước.",
+            )
+            return
+        if current == "running":
+            QMessageBox.information(
+                self, "Service đang chạy", "Service Kidsroom đang chạy."
+            )
+            return
+        if not self.confirm(
+            "Khởi động Kidsroom Service",
+            "Windows sẽ yêu cầu quyền quản trị để khởi động service.\n"
+            "Service sẽ mở màn hình học khi tài khoản trẻ đăng nhập.\n\n"
+            "Tiếp tục?",
+        ):
+            return
+        if self.run_service_action("start"):
+            QMessageBox.information(
+                self, "Service đã chạy",
+                "Service Kidsroom đã được khởi động.\n"
+                "Giao diện học sẽ xuất hiện khi tài khoản trẻ đăng nhập.",
+            )
+
     @guarded
     def stop_service(self):
-        if QMessageBox.question(
-            self, "Dừng Kidsroom Service",
-            "Windows sẽ yêu cầu quyền quản trị để dừng service và tắt toàn bộ chương trình Kidsroom.\n"
-            "Tiếp tục?",
-        ) != QMessageBox.StandardButton.Yes:
+        current = self.current_service_state()
+        if current is None:
+            QMessageBox.information(
+                self, "Service chưa cài đặt",
+                "Service Kidsroom chưa được cài đặt.\n"
+                "Dùng nút 'Đóng chương trình' nếu chỉ muốn đóng Kidsroom.",
+            )
+            self.refresh_service_status()
             return
-
-        if getattr(sys, "frozen", False):
-            executable = Path(sys.executable).with_name("KidsroomService.exe")
-            arguments = "stop"
-        else:
-            executable = Path(sys.executable)
-            if executable.name.casefold() == "pythonw.exe":
-                executable = executable.with_name("python.exe")
-            arguments = "-I -m kidsroom.service stop"
-        if not executable.is_file():
-            raise FileNotFoundError(f"Không tìm thấy chương trình điều khiển service: {executable}")
-
-        result = win32api.ShellExecute(
-            0, "runas", str(executable), arguments, str(executable.parent),
-            win32con.SW_SHOWNORMAL,
-        )
-        if result <= 32:
-            raise OSError(f"Windows không thể khởi chạy lệnh dừng service (mã lỗi {result}).")
+        if not self.confirm(
+            "Dừng Kidsroom Service",
+            "Windows sẽ yêu cầu quyền quản trị để dừng service KidsroomService.exe; "
+            "sau khi service đã dừng, chương trình Kidsroom sẽ đóng.\n\n"
+            "Tiếp tục?",
+        ):
+            return
+        if not self.run_service_action("stop"):
+            return
         QMessageBox.information(
-            self, "Đã gửi yêu cầu",
-            "Windows đã mở lệnh dừng service với quyền quản trị.\n"
-            "Chương trình Kidsroom sẽ đóng ngay bây giờ.",
+            self, "Đã dừng service",
+            "Windows đã dừng service Kidsroom. Chương trình Kidsroom sẽ đóng ngay bây giờ.",
         )
         self.exit_requested = True
         if self.parent() and hasattr(self.parent(), "shutdown"):

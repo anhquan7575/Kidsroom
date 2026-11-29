@@ -36,9 +36,9 @@ jobs:
           path: |
             ~/.buildozer
             android_kidsroom/.buildozer
-          key: buildozer-${{ runner.os }}-v1-${{ hashFiles('android_kidsroom/buildozer.spec') }}
+          key: buildozer-${{ runner.os }}-v2-${{ hashFiles('android_kidsroom/buildozer.spec') }}
           restore-keys: |
-            buildozer-${{ runner.os }}-v1-
+            buildozer-${{ runner.os }}-v2-
 
       - name: Install system dependencies for Buildozer & p4a
         run: |
@@ -47,12 +47,12 @@ jobs:
             git zip unzip autoconf libtool pkg-config \
             zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
             cmake libffi-dev libssl-dev automake libltdl-dev \
-            build-essential ccache patch
+            build-essential ccache patch libsqlite3-dev
 
       - name: Install Buildozer and Cython
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "cython<3.0" "setuptools<70" wheel buildozer
+          python -m pip install "cython==0.29.36" "setuptools<70" wheel buildozer
 
       - name: Build Android APK with Buildozer
         working-directory: android_kidsroom

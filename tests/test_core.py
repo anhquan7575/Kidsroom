@@ -561,5 +561,132 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(outcome_unicode["status"], "rewarded")
 
 
+class AITutorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "data.sqlite3"
+        self.store = Store(self.path)
+        self.now = datetime(2026, 11, 15, 12).timestamp()
+
+    def tearDown(self):
+        self.store.close()
+        self.temp.cleanup()
+
+    def test_seed_bundled_ai_lessons_and_crud(self):
+        from kidsroom.ai_tutor import BUNDLED_AI_LESSONS
+
+        seeded = self.store.seed_ai_lessons(BUNDLED_AI_LESSONS)
+        self.assertEqual(len(seeded), 4)
+        self.assertEqual(self.store.seed_ai_lessons(BUNDLED_AI_LESSONS), [])
+
+        lessons = self.store.ai_lessons()
+        self.assertEqual(len(lessons), 4)
+        self.assertEqual(lessons[0]["subject"], "Toán lớp 6")
+        self.assertEqual(lessons[0]["target_questions"], 10)
+        self.assertGreaterEqual(len(lessons[0]["question_bank"]), 10)
+
+        self.store.set_ai_lesson_visible(lessons[0]["id"], False)
+        self.assertEqual(len(self.store.ai_lessons(visible_only=True)), 3)
+
+        self.store.delete_ai_lesson(lessons[0]["id"])
+        self.assertEqual(len(self.store.ai_lessons()), 3)
+
+    def test_local_answer_checking_and_reward_grant(self):
+        from kidsroom.ai_tutor import BUNDLED_AI_LESSONS, check_answer_locally
+
+        self.store.seed_ai_lessons(BUNDLED_AI_LESSONS)
+        lesson = self.store.ai_lessons(visible_only=True)[0]
+        q_choice = next(q for q in lesson["question_bank"] if q["kind"] == "choice")
+        q_short = next(q for q in lesson["question_bank"] if q["kind"] == "short")
+
+        ok, msg = check_answer_locally(q_choice, q_choice["correct"])
+        self.assertTrue(ok)
+        self.assertIn("Chính xác", msg)
+
+        wrong_idx = (q_choice["correct"] + 1) % len(q_choice["choices"])
+        ok, msg = check_answer_locally(q_choice, wrong_idx)
+        self.assertFalse(ok)
+        self.assertIn("Chưa đúng", msg)
+
+        ok, msg = check_answer_locally(q_short, q_short["accepted"][0])
+        self.assertTrue(ok)
+
+        ok, _ = check_answer_locally(q_short, "sai_dap_an_999999")
+        self.assertFalse(ok)
+
+        minutes = self.store.reward_ai_lesson(lesson["id"], self.now)
+        self.assertEqual(minutes, 15)
+        self.assertEqual(self.store.reward_time(self.now), 15 * 60)
+        self.assertEqual(self.store.reward_progress(self.now)["used"], 1)
+
+    def test_gemini_settings_and_question_bank_append(self):
+        self.store.configure({
+            "gemini_api_key": "AIzaTestKey123",
+            "gemini_model": "gemini-3.5-flash-lite",
+            "ai_target_questions": 12,
+        })
+        settings = self.store.settings()
+        self.assertEqual(settings["gemini_api_key"], "AIzaTestKey123")
+        self.assertEqual(settings["gemini_model"], "gemini-3.5-flash-lite")
+        self.assertEqual(settings["ai_target_questions"], 12)
+
+        lesson_id = self.store.save_ai_lesson(
+            title="Bài học thử nghiệm",
+            subject="Toán 6",
+            description="Nội dung SGK Toán 6",
+            visible=True,
+            target_questions=10,
+            minutes=20,
+            question_bank=[
+                {
+                    "kind": "short",
+                    "prompt": "Tính 2^3?",
+                    "accepted": ["8"],
+                    "explanation": "2^3 = 8",
+                }
+            ],
+        )
+        total = self.store.append_ai_lesson_questions(
+            lesson_id,
+            [
+                {
+                    "kind": "choice",
+                    "prompt": "Số nào là số nguyên tố?",
+                    "choices": ["A. 4", "B. 7"],
+                    "correct": 1,
+                    "explanation": "7 chỉ chia hết cho 1 và 7.",
+                }
+            ],
+        )
+        self.assertEqual(total, 2)
+
+    def test_completed_ai_lesson_locks_until_all_visible_ai_lessons_finish_round(self):
+        l1 = self.store.save_ai_lesson("Bài 1", "Toán 6", "", True, 5, 10, [], random_order=False)
+        l2 = self.store.save_ai_lesson("Bài 2", "Toán 6", "", True, 5, 10, [], random_order=True)
+        self.assertFalse(self.store.ai_lesson(l1)["random_order"])
+        self.assertTrue(self.store.ai_lesson(l2)["random_order"])
+
+        # Complete lesson 1 -> locked in round 1
+        self.store.reward_ai_lesson(l1, self.now)
+        progress = self.store.reward_progress(self.now)
+        self.assertEqual(progress["ai_round"], 1)
+        self.assertTrue(progress["tasks"][f"ai_lesson:{l1}"]["attempt_limit_reached"])
+        self.assertFalse(progress["tasks"][f"ai_lesson:{l2}"]["attempt_limit_reached"])
+
+        # Trying to reward lesson 1 again before lesson 2 finishes raises ValueError
+        with self.assertRaises(ValueError):
+            self.store.reward_ai_lesson(l1, self.now + 10)
+
+        # Complete lesson 2 -> all visible AI lessons completed, round advances to 2 and unlocks both!
+        self.store.reward_ai_lesson(l2, self.now + 20)
+        progress2 = self.store.reward_progress(self.now + 20)
+        self.assertEqual(progress2["ai_round"], 2)
+        self.assertFalse(progress2["tasks"][f"ai_lesson:{l1}"]["attempt_limit_reached"])
+        self.assertFalse(progress2["tasks"][f"ai_lesson:{l2}"]["attempt_limit_reached"])
+
+        # Now lesson 1 can be completed again in round 2
+        self.store.reward_ai_lesson(l1, self.now + 30)
+
+
 if __name__ == "__main__":
     unittest.main()

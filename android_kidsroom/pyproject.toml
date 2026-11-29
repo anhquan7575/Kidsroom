@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kidsroom-android"
+version = "0.1.0"
+description = "Android mobile learning and screen-time companion for families (Kivy + Gemini AI Tutor)"
+requires-python = ">=3.11"
+dependencies = [
+    "kivy>=2.3.0",
+]
+
+[project.scripts]
+kidsroom-android = "kidsroom_android.mobile_app:run_kivy_app"
+
+[tool.setuptools.packages.find]
+include = ["kidsroom_android*"]

@@ -18,13 +18,14 @@ from PySide6.QtWidgets import (
 )
 
 from kidsroom import storage
+from kidsroom.ai_tutor import BUNDLED_AI_LESSONS
 from kidsroom.core import MAX_EXERCISE_ATTEMPTS, Store
 from kidsroom.exams import BUNDLED_EXAMS
 from kidsroom.runtime import external_dll_search
 from kidsroom.theme import apply_theme
 from kidsroom.vision import VisionWorker, foreground_region, load_template
 from kidsroom.widgets import (
-    ExerciseDialog, ParentDialog, button, guarded, new_password,
+    AIStudyDialog, ExerciseDialog, ParentDialog, button, guarded, new_password,
 )
 
 
@@ -141,6 +142,8 @@ class LearningWindow(QMainWindow):
         actions = QHBoxLayout()
         self.start_button = button("Bắt đầu nhiệm vụ", self.start_exercise, actions)
         self.start_button.setObjectName("primary")
+        self.ai_study_button = button("Học bài với AI", self.start_ai_study, actions)
+        self.ai_study_button.setObjectName("primary")
         self.use_computer_button = button("Sử dụng máy tính", self.use_computer, actions)
         self.use_computer_button.setObjectName("useComputer")
         self.typing_button = button("Luyện đánh máy", self.start_typing, actions)
@@ -285,6 +288,22 @@ class LearningWindow(QMainWindow):
             not task["reason"] and not task["pending"]
             for name, task in progress["tasks"].items() if name.startswith("exercise:")
         ))
+        visible_ai_lessons = self.store.ai_lessons(True)
+        available_ai_lessons = [
+            lesson for lesson in visible_ai_lessons
+            if not progress["tasks"].get(f"ai_lesson:{lesson['id']}", {}).get("reason")
+        ]
+        ai_available = bool(available_ai_lessons) and progress["used"] < progress["limit"]
+        self.ai_study_button.setEnabled(ai_available)
+        if not visible_ai_lessons:
+            self.ai_study_button.setText("Học bài với AI (Chưa có bài)")
+        elif progress["used"] >= progress["limit"]:
+            self.ai_study_button.setText("Học bài với AI · Hết lượt hôm nay")
+        else:
+            ai_round = progress.get("ai_round", 1)
+            self.ai_study_button.setText(
+                f"Học bài với AI (Còn {len(available_ai_lessons)}/{len(visible_ai_lessons)} bài · Vòng {ai_round})"
+            )
         if progress["used"] >= progress["limit"] and not reward_time:
             self.message.setText("Đã hết lượt thưởng hôm nay. Hẹn em ngày mai!")
         self.cancel_typing_button.setEnabled(self.worker is not None)
@@ -370,6 +389,31 @@ class LearningWindow(QMainWindow):
         dialog = ExerciseDialog(self, self.store, exercise)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if dialog.outcome["status"] == "rewarded":
+                self.announce_reward(dialog.outcome["minutes"])
+        self.refresh()
+        self.tick()
+
+    @guarded
+    def start_ai_study(self):
+        if not self.store.get("password"):
+            self.setup_password()
+            return
+        self.stop_worker()
+        lessons = self.store.ai_lessons(True)
+        if not lessons:
+            raise ValueError("Chưa có bài học AI nào hiển thị. Hãy nhờ cha mẹ bật bài học trong Quản lý -> Học với AI.")
+        progress = self.store.reward_progress()
+        available_lesson = next(
+            (
+                lesson for lesson in lessons
+                if not progress["tasks"].get(f"ai_lesson:{lesson['id']}", {}).get("reason")
+            ),
+            lessons[0],
+        )
+        self.store.require_reward(f"ai_lesson:{available_lesson['id']}")
+        dialog = AIStudyDialog(self, self.store, initial_lesson_id=available_lesson["id"])
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.outcome:
+            if dialog.outcome.get("status") == "rewarded":
                 self.announce_reward(dialog.outcome["minutes"])
         self.refresh()
         self.tick()
@@ -519,7 +563,7 @@ class LearningWindow(QMainWindow):
             dialog = ParentDialog(self, self.store, self.data_dir)
             dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
             dialog.exec()
-            if dialog.exit_requested:
+            if dialog.exit_requested and not self.shutting_down:
                 self.shutdown()
         finally:
             self.parent_open = False
@@ -529,17 +573,22 @@ class LearningWindow(QMainWindow):
                 self.tick()
 
     def shutdown(self):
-        self.stop_worker()
+        if self.shutting_down:
+            return
         self.shutting_down = True
+        self.stop_worker()
         self.timer.stop()
         self.tray.hide()
         self.panel.hide()
+        self.panel.close()
         for shield in self.shields:
             shield.hide()
             shield.close()
+        self.hide()
         self.close()
         app = QApplication.instance()
         if app:
+            QTimer.singleShot(0, app.quit)
             app.quit()
 
     def closeEvent(self, event):
@@ -602,8 +651,11 @@ def main():
             imported = store.seed_exams(BUNDLED_EXAMS)
             if imported:
                 LOG.info("Imported %d bundled exams.", len(imported))
+            imported_ai = store.seed_ai_lessons(BUNDLED_AI_LESSONS)
+            if imported_ai:
+                LOG.info("Imported %d bundled AI lessons.", len(imported_ai))
         except (ValueError, sqlite3.Error):
-            LOG.exception("Could not import bundled exams.")
+            LOG.exception("Could not import bundled exams or AI lessons.")
         window = LearningWindow(store, data_dir)
         window.begin()
         app.exec()

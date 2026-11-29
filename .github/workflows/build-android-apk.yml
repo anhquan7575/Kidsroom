@@ -1,0 +1,37 @@
+name: Build Kidsroom Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "android_kidsroom/**"
+      - ".github/workflows/build-android-apk.yml"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Android unit tests
+        working-directory: android_kidsroom
+        run: python -m unittest discover -s tests -v
+
+      - name: Build Android APK with Buildozer
+        uses: ArtemSBulgakov/buildozer-action@v1
+        with:
+          command: buildozer android debug
+          workdir: android_kidsroom
+          buildozer_version: stable
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kidsroom-Android-APK
+          path: android_kidsroom/bin/*.apk

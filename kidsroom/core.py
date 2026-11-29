@@ -22,6 +22,9 @@ DEFAULT_SETTINGS = {
     "match_threshold": 0.9,
     "daily_reward_limit": 4,
     "reward_minutes": None,
+    "gemini_api_key": "",
+    "gemini_model": "gemini-3.5-flash-lite",
+    "ai_target_questions": 10,
 }
 MAX_EXERCISE_ATTEMPTS = 2
 
@@ -258,8 +261,25 @@ class Store:
             CREATE TABLE IF NOT EXISTS exercise_attempts (
                 exercise_id INTEGER PRIMARY KEY, attempts INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ai_lessons (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, subject TEXT NOT NULL,
+                description TEXT NOT NULL, visible INTEGER NOT NULL,
+                target_questions INTEGER NOT NULL, minutes INTEGER NOT NULL,
+                question_bank TEXT NOT NULL, random_order INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS ai_lesson_completions (
+                lesson_id INTEGER PRIMARY KEY, completed INTEGER NOT NULL
+            );
         """)
         self.db.commit()
+        ai_cols = {
+            row["name"] for row in self.db.execute("PRAGMA table_info(ai_lessons)")
+        }
+        if "random_order" not in ai_cols:
+            self.db.execute(
+                "ALTER TABLE ai_lessons ADD COLUMN random_order INTEGER NOT NULL DEFAULT 1"
+            )
+            self.db.commit()
         if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
             with self.transaction():
                 self.db.execute("""
@@ -279,6 +299,7 @@ class Store:
                 self.db.execute("PRAGMA user_version = 1")
         with self.transaction():
             self._complete_exam_round_if_ready()
+            self._complete_ai_round_if_ready()
 
     def close(self):
         self.db.close()
@@ -319,6 +340,15 @@ class Store:
             threshold = settings["match_threshold"]
             if type(threshold) not in (int, float) or not 0.7 <= threshold <= 0.99:
                 raise ValueError("Ngưỡng nhận diện phải từ 0.70 đến 0.99.")
+        if "ai_target_questions" in settings:
+            target_q = settings["ai_target_questions"]
+            if type(target_q) is not int or not 1 <= target_q <= 100:
+                raise ValueError("Số câu trả lời đúng cần đạt phải là số nguyên từ 1 đến 100.")
+        if "gemini_api_key" in settings and not isinstance(settings["gemini_api_key"], str):
+            raise ValueError("Gemini API Key phải là chuỗi văn bản.")
+        if "gemini_model" in settings:
+            if not isinstance(settings["gemini_model"], str) or not settings["gemini_model"].strip():
+                raise ValueError("Tên model Gemini không hợp lệ.")
         with self.transaction():
             for key, value in settings.items():
                 self._set(key, value)
@@ -487,6 +517,195 @@ class Store:
                 self._set("seeded_exams", seeded)
         return imported
 
+    def ai_lessons(self, visible_only: bool = False) -> list[dict]:
+        sql = "SELECT * FROM ai_lessons"
+        if visible_only:
+            sql += " WHERE visible=1"
+        return [self._ai_lesson(row) for row in self.db.execute(sql + " ORDER BY id")]
+
+    @staticmethod
+    def _ai_lesson(row) -> dict:
+        result = dict(row)
+        result["visible"] = bool(result["visible"])
+        result["random_order"] = bool(result.get("random_order", 1))
+        result["question_bank"] = json.loads(result["question_bank"])
+        return result
+
+    def ai_lesson(self, lesson_id: int) -> dict:
+        row = self.db.execute("SELECT * FROM ai_lessons WHERE id=?", (lesson_id,)).fetchone()
+        if not row:
+            raise ValueError("Bài học AI không còn tồn tại.")
+        return self._ai_lesson(row)
+
+    def _ai_lesson_completed_in_round(self, lesson_id: int) -> bool:
+        row = self.db.execute(
+            "SELECT completed FROM ai_lesson_completions WHERE lesson_id=?", (lesson_id,)
+        ).fetchone()
+        return bool(row and row["completed"] >= 1)
+
+    def _complete_ai_round_if_ready(self) -> bool:
+        lesson_ids = [
+            row["id"] for row in self.db.execute(
+                "SELECT id FROM ai_lessons WHERE visible=1"
+            )
+        ]
+        if not lesson_ids or any(
+            not self._ai_lesson_completed_in_round(lesson_id)
+            for lesson_id in lesson_ids
+        ):
+            return False
+        self.db.execute("UPDATE ai_lesson_completions SET completed=0")
+        self._set("ai_round", self.get("ai_round", 1) + 1)
+        return True
+
+    def _record_ai_lesson_completion(self, lesson_id: int) -> bool:
+        self.db.execute(
+            "INSERT INTO ai_lesson_completions(lesson_id,completed) VALUES (?,1) "
+            "ON CONFLICT(lesson_id) DO UPDATE SET completed=completed+1",
+            (lesson_id,),
+        )
+        return self._complete_ai_round_if_ready()
+
+    def save_ai_lesson(
+        self,
+        title: str,
+        subject: str,
+        description: str,
+        visible: bool,
+        target_questions: int,
+        minutes: int,
+        question_bank: list[dict] | None = None,
+        lesson_id: int | None = None,
+        random_order: bool = True,
+    ) -> int:
+        from kidsroom.ai_tutor import validate_ai_question_bank
+
+        title = replace_superscripts(title) if isinstance(title, str) else title
+        subject = replace_superscripts(subject) if isinstance(subject, str) else subject
+        description = replace_superscripts(description) if isinstance(description, str) else description
+        if not isinstance(title, str) or not title.strip():
+            raise ValueError("Cần nhập tên bài học AI.")
+        if not isinstance(subject, str):
+            raise ValueError("Môn học phải là chuỗi văn bản.")
+        if not isinstance(description, str):
+            description = ""
+        if type(target_questions) is not int or not 1 <= target_questions <= 100:
+            raise ValueError("Số câu hỏi mục tiêu cần từ 1 đến 100.")
+        minutes_value(minutes)
+        bank = validate_ai_question_bank(question_bank or [])
+        values = (
+            title.strip(),
+            subject.strip(),
+            description.strip(),
+            int(visible),
+            target_questions,
+            minutes,
+            json.dumps(bank, ensure_ascii=False),
+            int(bool(random_order)),
+        )
+        with self.transaction():
+            if lesson_id is None:
+                cursor = self.db.execute(
+                    "INSERT INTO ai_lessons(title,subject,description,visible,target_questions,minutes,question_bank,random_order) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    values,
+                )
+                saved_id = cursor.lastrowid
+            else:
+                cursor = self.db.execute(
+                    "UPDATE ai_lessons SET title=?,subject=?,description=?,visible=?,target_questions=?,minutes=?,question_bank=?,random_order=? "
+                    "WHERE id=?",
+                    (*values, lesson_id),
+                )
+                if cursor.rowcount != 1:
+                    raise ValueError("Không tìm thấy bài học AI.")
+                saved_id = lesson_id
+            self._complete_ai_round_if_ready()
+        return saved_id
+
+    def set_ai_lesson_visible(self, lesson_id: int, visible: bool):
+        with self.transaction():
+            cursor = self.db.execute(
+                "UPDATE ai_lessons SET visible=? WHERE id=?", (int(visible), lesson_id)
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Không tìm thấy bài học AI.")
+            self._complete_ai_round_if_ready()
+
+    def set_ai_lesson_random_order(self, lesson_id: int, random_order: bool):
+        with self.transaction():
+            cursor = self.db.execute(
+                "UPDATE ai_lessons SET random_order=? WHERE id=?",
+                (int(bool(random_order)), lesson_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Không tìm thấy bài học AI.")
+
+    def delete_ai_lesson(self, lesson_id: int):
+        with self.transaction():
+            cursor = self.db.execute("DELETE FROM ai_lessons WHERE id=?", (lesson_id,))
+            if cursor.rowcount != 1:
+                raise ValueError("Không tìm thấy bài học AI.")
+            self.db.execute("DELETE FROM ai_lesson_completions WHERE lesson_id=?", (lesson_id,))
+            self._complete_ai_round_if_ready()
+
+    def append_ai_lesson_questions(self, lesson_id: int, new_questions: list[dict]) -> int:
+        from kidsroom.ai_tutor import validate_ai_question_bank
+
+        lesson = self.ai_lesson(lesson_id)
+        validated = validate_ai_question_bank(new_questions)
+        existing = lesson["question_bank"]
+        existing_prompts = {q["prompt"].strip().casefold() for q in existing}
+        added = 0
+        for q in validated:
+            key = q["prompt"].strip().casefold()
+            if key not in existing_prompts:
+                existing.append(q)
+                existing_prompts.add(key)
+                added += 1
+        with self.transaction():
+            self.db.execute(
+                "UPDATE ai_lessons SET question_bank=? WHERE id=?",
+                (json.dumps(existing, ensure_ascii=False), lesson_id),
+            )
+        return len(existing)
+
+    def seed_ai_lessons(self, lessons: list[tuple[str, dict]]) -> list[int]:
+        imported = []
+        seeded = self.get("seeded_ai_lessons", [])
+        for slug, lesson in lessons:
+            if slug in seeded:
+                continue
+            imported.append(
+                self.save_ai_lesson(
+                    title=lesson["title"],
+                    subject=lesson.get("subject", "Toán lớp 6"),
+                    description=lesson.get("description", ""),
+                    visible=lesson.get("visible", True),
+                    target_questions=lesson.get("target_questions", 10),
+                    minutes=lesson.get("minutes", 15),
+                    question_bank=lesson.get("question_bank", []),
+                    random_order=lesson.get("random_order", True),
+                )
+            )
+            seeded.append(slug)
+            with self.transaction():
+                self._set("seeded_ai_lessons", seeded)
+        return imported
+
+    def reward_ai_lesson(self, lesson_id: int, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        with self.transaction():
+            lesson = self.ai_lesson(lesson_id)
+            if not lesson["visible"]:
+                raise ValueError("Bài học AI đang được ẩn.")
+            task = f"ai_lesson:{lesson_id}"
+            self.require_reward(task, now)
+            minutes = self.reward_minutes(lesson["minutes"])
+            self._grant(task, minutes, now)
+            self._record_ai_lesson_completion(lesson_id)
+        return minutes
+
     @staticmethod
     def day(now: float) -> str:
         return datetime.fromtimestamp(now).date().isoformat()
@@ -507,6 +726,11 @@ class Store:
         }
         if settings["typing_exe"] and settings["typing_template"]:
             tasks.add("typing")
+        ai_tasks = {
+            f"ai_lesson:{row['id']}" for row in self.db.execute(
+                "SELECT id FROM ai_lessons WHERE visible=1"
+            )
+        }
         pending = {
             f"exercise:{row['exercise_id']}" for row in self.db.execute(
                 "SELECT DISTINCT exercise_id FROM submissions WHERE status='pending'"
@@ -516,19 +740,28 @@ class Store:
         limit = settings["daily_reward_limit"]
         completed_reward_rounds = min((counts.get(task, 0) for task in tasks), default=0)
         task_states = {}
-        for task in tasks:
+        for task in tasks | ai_tasks:
             reason = ""
             exercise_attempts = (
                 self._exam_attempt_count(int(task.split(":")[1]))
                 if task.startswith("exercise:") else 0
             )
+            ai_completed_in_round = (
+                self._ai_lesson_completed_in_round(int(task.split(":")[1]))
+                if task.startswith("ai_lesson:") else False
+            )
             attempt_limit_reached = (
-                task.startswith("exercise:")
-                and exercise_attempts >= MAX_EXERCISE_ATTEMPTS
+                (task.startswith("exercise:") and exercise_attempts >= MAX_EXERCISE_ATTEMPTS)
+                or (task.startswith("ai_lesson:") and ai_completed_in_round)
             )
             daily_limit_reached = used >= limit
             if daily_limit_reached:
                 reason = "Đã hết lượt thưởng hôm nay. Hãy quay lại vào ngày mai."
+            elif task.startswith("ai_lesson:") and ai_completed_in_round:
+                reason = (
+                    "Em đã hoàn thành bài học AI này trong vòng hiện tại. "
+                    "Hãy chọn bài học AI khác để hoàn thành hết vòng trước khi quay lại bài này nhé!"
+                )
             elif attempt_limit_reached:
                 reason = (
                     f"Đã làm đề này {MAX_EXERCISE_ATTEMPTS} lần. "
@@ -537,13 +770,18 @@ class Store:
             elif task == "typing" and counts.get(task, 0) > completed_reward_rounds:
                 reason = "Hãy hoàn thành các bài còn lại trong vòng này trước khi làm lại."
             task_states[task] = {
-                "completed": counts.get(task, 0), "attempts": exercise_attempts,
+                "completed": counts.get(task, 0),
+                "attempts": int(ai_completed_in_round) if task.startswith("ai_lesson:") else exercise_attempts,
                 "attempt_limit_reached": attempt_limit_reached,
                 "daily_limit_reached": daily_limit_reached,
-                "reason": reason, "pending": task in pending,
+                "reason": reason,
+                "pending": task in pending,
             }
         return {
-            "used": used, "limit": limit, "round": self.get("exam_round", 1),
+            "used": used,
+            "limit": limit,
+            "round": self.get("exam_round", 1),
+            "ai_round": self.get("ai_round", 1),
             "tasks": task_states,
         }
 

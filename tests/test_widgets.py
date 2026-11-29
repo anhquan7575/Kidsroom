@@ -19,7 +19,7 @@ from kidsroom.app import LearningWindow, Shield
 from kidsroom.core import Store
 from kidsroom.theme import apply_theme
 from kidsroom.vision import VisionWorker
-from kidsroom.widgets import ExerciseDialog, ParentDialog, QuestionEditor
+from kidsroom.widgets import AIStudyDialog, ExerciseDialog, ParentDialog, QuestionEditor
 
 
 class ShutdownSpy(QWidget):
@@ -183,7 +183,7 @@ class WidgetTests(unittest.TestCase):
         self.assertTrue(dialog.install_service_button.isEnabled())
         self.assertFalse(dialog.remove_service_button.isEnabled())
         self.assertFalse(dialog.start_service_button.isEnabled())
-        self.assertFalse(dialog.stop_service_button.isEnabled())
+        self.assertTrue(dialog.stop_service_button.isEnabled())
 
     def test_service_status_disables_actions_that_do_not_apply(self):
         dialog = self.keep(ParentDialog(None, self.store, self.root))
@@ -299,37 +299,31 @@ class WidgetTests(unittest.TestCase):
         dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
         with patch("kidsroom.service_control.state", return_value="running"), \
                 patch(
-                    "kidsroom.widgets.QMessageBox.question",
-                    return_value=QMessageBox.StandardButton.Yes,
-                ), patch(
                     "kidsroom.service_control.launch", return_value=True
-                ) as launch, patch("kidsroom.widgets.QMessageBox.information"):
+                ) as launch:
             dialog.stop_service()
         launch.assert_called_once_with("stop", "")
         self.assertTrue(dialog.exit_requested)
         parent_window.shutdown.assert_called_once()
 
-    def test_parent_stop_keeps_program_running_when_service_stays_up(self):
+    def test_parent_stop_exits_immediately_even_if_service_stop_fails(self):
         parent_window = self.keep(ShutdownSpy())
         dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
         with patch("kidsroom.service_control.state", return_value="running"), \
-                patch(
-                    "kidsroom.widgets.QMessageBox.question",
-                    return_value=QMessageBox.StandardButton.Yes,
-                ), patch("kidsroom.service_control.launch", return_value=False), \
-                patch("kidsroom.widgets.QMessageBox.warning") as warning:
+                patch("kidsroom.service_control.launch", return_value=False), \
+                patch("kidsroom.widgets.QMessageBox.warning"):
             dialog.stop_service()
-        warning.assert_called_once()
-        self.assertFalse(dialog.exit_requested)
-        parent_window.shutdown.assert_not_called()
+        self.assertTrue(dialog.exit_requested)
+        parent_window.shutdown.assert_called_once()
 
-    def test_parent_stop_without_service_does_not_close_program(self):
-        dialog = self.keep(ParentDialog(None, self.store, self.root))
-        with patch("kidsroom.service_control.launch") as launch, \
-                patch("kidsroom.widgets.QMessageBox.information"):
+    def test_parent_stop_without_service_exits_immediately(self):
+        parent_window = self.keep(ShutdownSpy())
+        dialog = self.keep(ParentDialog(parent_window, self.store, self.root))
+        with patch("kidsroom.service_control.launch") as launch:
             dialog.stop_service()
         launch.assert_not_called()
-        self.assertFalse(dialog.exit_requested)
+        self.assertTrue(dialog.exit_requested)
+        parent_window.shutdown.assert_called_once()
 
     def test_parent_imports_exam_from_pasted_json(self):
         dialog = self.keep(ParentDialog(None, self.store, self.root))
@@ -371,20 +365,7 @@ class WidgetTests(unittest.TestCase):
             if item.text() == "Đóng chương trình"
         )
         self.assertIsNotNone(close_btn)
-
-        with patch(
-            "kidsroom.widgets.QMessageBox.question",
-            return_value=QMessageBox.StandardButton.No,
-        ):
-            close_btn.click()
-        self.assertFalse(dialog.exit_requested)
-        parent_window.shutdown.assert_not_called()
-
-        with patch(
-            "kidsroom.widgets.QMessageBox.question",
-            return_value=QMessageBox.StandardButton.Yes,
-        ):
-            close_btn.click()
+        close_btn.click()
         self.assertTrue(dialog.exit_requested)
         parent_window.shutdown.assert_called_once()
 
@@ -635,6 +616,117 @@ class WidgetTests(unittest.TestCase):
             window.tick()
         self.assertTrue(window.start_button.isEnabled())
         self.assertIn("0 / 1", window.reward_summary.text())
+
+    def test_ai_study_dialog_counts_only_correct_answers_and_rewards_at_target(self):
+        lesson_id = self.store.save_ai_lesson(
+            title="Bài 1: Tập hợp",
+            subject="Toán lớp 6",
+            description="Tập hợp số tự nhiên",
+            visible=True,
+            target_questions=2,
+            minutes=15,
+            random_order=False,
+            question_bank=[
+                {
+                    "kind": "short",
+                    "prompt": "Tính 5 + 5?",
+                    "accepted": ["10"],
+                    "explanation": "5 + 5 = 10",
+                },
+                {
+                    "kind": "choice",
+                    "prompt": "Số nào thuộc N*?",
+                    "choices": ["A. 0", "B. 1"],
+                    "correct": 1,
+                    "explanation": "N* không chứa số 0.",
+                },
+                {
+                    "kind": "short",
+                    "prompt": "Tính 3 + 4?",
+                    "accepted": ["7"],
+                    "explanation": "3 + 4 = 7",
+                },
+            ],
+        )
+        dialog = self.keep(AIStudyDialog(None, self.store, initial_lesson_id=lesson_id))
+        self.assertEqual(dialog.correct_count, 0)
+        self.assertEqual(dialog.target_count, 2)
+        self.assertEqual(dialog.current_question["prompt"], "Tính 5 + 5?")
+
+        # 1. Answer first question WRONG -> not counted, explanation shown
+        dialog.short_input.setText("99")
+        dialog.check_current_answer()
+        self.assertEqual(dialog.correct_count, 0)
+        self.assertIn("CHƯA ĐÚNG", dialog.feedback_box.toPlainText())
+        self.assertIn("5 + 5 = 10", dialog.feedback_box.toPlainText())
+
+        # Move to next question (choice) - strictly sequential since random_order=False
+        dialog.load_next_question()
+        self.assertEqual(dialog.current_question["prompt"], "Số nào thuộc N*?")
+        dialog.choice_box.setCurrentIndex(2)  # index 2 corresponds to data=1 ("B. 1")
+        dialog.check_current_answer()
+        self.assertEqual(dialog.correct_count, 1)
+        self.assertIn("CHÍNH XÁC", dialog.feedback_box.toPlainText())
+
+        # Move to third question and answer RIGHT -> reaches target=2 and grants reward!
+        dialog.load_next_question()
+        self.assertEqual(dialog.current_question["prompt"], "Tính 3 + 4?")
+        dialog.short_input.setText("7")
+        with patch("kidsroom.widgets.QMessageBox.information") as info:
+            dialog.check_current_answer()
+        info.assert_called_once()
+        self.assertEqual(dialog.correct_count, 2)
+        self.assertEqual(dialog.outcome["status"], "rewarded")
+        self.assertEqual(dialog.outcome["minutes"], 15)
+        self.assertGreater(self.store.reward_time(), 895)
+
+    def test_ai_study_dialog_locks_completed_lesson_and_shuffles_when_random_order(self):
+        bank = [
+            {"kind": "short", "prompt": f"Câu {i}?", "accepted": [str(i)], "explanation": ""}
+            for i in range(1, 6)
+        ]
+        l1 = self.store.save_ai_lesson("Bài 1", "Toán 6", "", True, 1, 10, bank, random_order=False)
+        l2 = self.store.save_ai_lesson("Bài 2", "Toán 6", "", True, 1, 10, bank, random_order=True)
+
+        # Complete lesson 1
+        self.store.reward_ai_lesson(l1)
+
+        # Opening AIStudyDialog should automatically select lesson 2 (since lesson 1 is locked)
+        with patch("kidsroom.widgets.random.shuffle") as shuffle_mock:
+            dialog = self.keep(AIStudyDialog(None, self.store))
+            self.assertEqual(dialog.current_lesson["id"], l2)
+            shuffle_mock.assert_called_once()
+        self.assertFalse(dialog.lesson_combo.model().item(0).isEnabled())
+        self.assertTrue(dialog.lesson_combo.model().item(1).isEnabled())
+
+    def test_parent_can_configure_gemini_api_and_toggle_ai_lessons(self):
+        from kidsroom.ai_tutor import BUNDLED_AI_LESSONS
+
+        self.store.seed_ai_lessons(BUNDLED_AI_LESSONS)
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        tabs = dialog.findChild(QTabWidget)
+        self.assertEqual(tabs.tabText(4), "Học với AI")
+        self.assertEqual(dialog.ai_lesson_list.rowCount(), 4)
+        self.assertEqual(dialog.ai_lesson_list.columnCount(), 7)
+
+        dialog.gemini_api_key.setText("AIzaSyMyKey")
+        dialog.ai_target_questions.setValue(8)
+        with patch("kidsroom.widgets.QMessageBox.information"):
+            dialog.save_ai_settings()
+
+        self.assertEqual(self.store.settings()["gemini_api_key"], "AIzaSyMyKey")
+        self.assertEqual(self.store.settings()["ai_target_questions"], 8)
+        self.assertEqual(self.store.ai_lessons()[0]["target_questions"], 8)
+
+        dialog.ai_lesson_list.setCurrentRow(0)
+        dialog.toggle_ai_lesson()
+        self.assertFalse(self.store.ai_lessons()[0]["visible"])
+
+        # Toggle random vs sequential question order
+        self.assertTrue(self.store.ai_lessons()[0]["random_order"])
+        dialog.toggle_ai_lesson_order()
+        self.assertFalse(self.store.ai_lessons()[0]["random_order"])
+        self.assertEqual(dialog.ai_lesson_list.item(0, 4).text(), "Theo thứ tự")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from functools import wraps
 import hashlib
 import logging
 from pathlib import Path
+import random
 import shutil
 import sqlite3
 import sys
@@ -20,7 +21,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from kidsroom import service_control
+from kidsroom import ai_tutor, service_control
 from kidsroom.core import MAX_EXERCISE_ATTEMPTS, Store, validate_questions
 from kidsroom.vision import load_template
 
@@ -305,6 +306,553 @@ class ExerciseDialog(QDialog):
         self.accept()
 
 
+class AILessonEditorDialog(QDialog):
+    def __init__(self, parent, store: Store, lesson: dict | None = None, *, shared_reward: bool = False):
+        super().__init__(parent)
+        self.setWindowTitle("Thiết lập bài học với AI")
+        self.resize(900, 680)
+        self.store = store
+        self.lesson = lesson
+        self.result_data = None
+        self.question_bank = list(lesson["question_bank"]) if lesson else []
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+
+        heading = QLabel("Thiết kế bài học tương tác với Gia sư AI")
+        heading.setObjectName("sectionTitle")
+        layout.addWidget(heading)
+
+        form = QFormLayout()
+        self.title_edit = QLineEdit(lesson["title"] if lesson else "")
+        self.title_edit.setPlaceholderText("Ví dụ: Bài 1: Tập hợp - Toán lớp 6")
+        self.subject_edit = QLineEdit(lesson["subject"] if lesson else "Toán lớp 6")
+        self.subject_edit.setPlaceholderText("Ví dụ: Toán lớp 6")
+
+        default_target = store.settings().get("ai_target_questions", 10)
+        self.target_questions = QSpinBox()
+        self.target_questions.setRange(1, 100)
+        self.target_questions.setSuffix(" câu đúng")
+        self.target_questions.setValue(lesson["target_questions"] if lesson else default_target)
+
+        self.minutes = minute_spin(lesson["minutes"] if lesson else 15)
+        self.minutes.setEnabled(not shared_reward)
+        if shared_reward:
+            self.minutes.setToolTip("Đang sử dụng thời gian thưởng chung.")
+
+        self.visible = QCheckBox("Hiển thị bài học này cho con chọn")
+        self.visible.setChecked(lesson["visible"] if lesson else True)
+
+        self.order_combo = QComboBox()
+        self.order_combo.addItem("Ngẫu nhiên (Mỗi lần làm bài nhảy câu hỏi như đề mới)", True)
+        self.order_combo.addItem("Theo thứ tự (Hết câu 1 đến câu 2, câu 3...)", False)
+        is_random = lesson.get("random_order", True) if lesson else True
+        self.order_combo.setCurrentIndex(0 if is_random else 1)
+
+        self.description_edit = QTextEdit()
+        self.description_edit.setPlaceholderText(
+            "Nhập nội dung tóm tắt kiến thức, công thức hoặc tải nội dung từ tệp tài liệu / sách giáo khoa (.txt, .md)...\n"
+            "AI sẽ dựa sát vào kiến thức này để đặt câu hỏi, kiểm tra đáp án và giảng bài cho con."
+        )
+        if lesson:
+            self.description_edit.setPlainText(lesson.get("description", ""))
+        self.description_edit.setMinimumHeight(140)
+
+        doc_row = QHBoxLayout()
+        button("Tải tài liệu từ tệp (.txt, .md)...", self.load_document, doc_row)
+        button("Dùng Gemini tạo sẵn lô 15 câu hỏi (Tiết kiệm chi phí)", self.pregenerate_questions, doc_row).setObjectName("primary")
+        doc_row.addStretch()
+
+        self.bank_status = QLabel()
+        self.bank_status.setObjectName("rewardSummary")
+        self.update_bank_status()
+
+        bank_actions = QHBoxLayout()
+        button("Xóa ngân hàng câu hỏi đã lưu", self.clear_bank, bank_actions).setObjectName("danger")
+        bank_actions.addStretch()
+
+        form.addRow("Tên bài học", self.title_edit)
+        form.addRow("Môn / Lớp", self.subject_edit)
+        form.addRow("Số câu trả lời đúng để thưởng", self.target_questions)
+        form.addRow(
+            "Thưởng riêng của bài" if not shared_reward else "Thưởng riêng (đang dùng mức chung)",
+            self.minutes,
+        )
+        form.addRow("Thứ tự ra câu hỏi", self.order_combo)
+        form.addRow(self.visible)
+        form.addRow("Tài liệu / Kiến thức bài học", self.description_edit)
+        form.addRow("Công cụ tối ưu AI", doc_row)
+        form.addRow("Ngân hàng câu hỏi lưu sẵn", self.bank_status)
+        form.addRow("", bank_actions)
+        layout.addLayout(form)
+
+        note = QLabel(
+            "Mẹo tiết kiệm chi phí Gemini API:\n"
+            "• Khi bấm 'Dùng Gemini tạo sẵn lô 15 câu hỏi', chương trình chỉ gọi API đúng 1 lần để biên soạn "
+            "cả bộ câu hỏi kèm đáp án và lời giải chi tiết từ tài liệu bạn nhập, sau đó lưu vào máy.\n"
+            "• Khi học sinh học bài, phần mềm ưu tiên lấy câu hỏi từ kho lưu sẵn (tốc độ tức thì, 0 tốn phí). "
+            "Nếu học sinh trả lời sai, AI sẽ giải thích chi tiết, không tính điểm câu đó và đưa ra câu hỏi tương tự."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("hint")
+        layout.addWidget(note)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self.save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def update_bank_status(self):
+        self.bank_status.setText(
+            f"Hiện có {len(self.question_bank)} câu hỏi đã được biên soạn và lưu sẵn trong bài học này."
+        )
+
+    @guarded
+    def load_document(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Chọn tệp tài liệu bài học / sách giáo khoa",
+            "",
+            "Tài liệu văn bản (*.txt *.md *.json);;Tất cả tệp (*.*)",
+        )
+        if not path:
+            return
+        content = ai_tutor.extract_document_text(Path(path))
+        current = self.description_edit.toPlainText().strip()
+        if current:
+            self.description_edit.setPlainText(current + "\n\n" + content)
+        else:
+            self.description_edit.setPlainText(content)
+        QMessageBox.information(
+            self,
+            "Đã tải tài liệu",
+            f"Đã nạp {len(content)} ký tự nội dung tài liệu vào bài học.\n"
+            "Bạn có thể bấm 'Dùng Gemini tạo sẵn lô 15 câu hỏi' để AI xử lý tài liệu này ngay.",
+        )
+
+    @guarded
+    def pregenerate_questions(self):
+        title = self.title_edit.text().strip()
+        if not title:
+            raise ValueError("Hãy nhập Tên bài học trước khi tạo câu hỏi với Gemini.")
+        settings = self.store.settings()
+        api_key = settings.get("gemini_api_key", "").strip()
+        model = settings.get("gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL)
+        temp_lesson = {
+            "title": title,
+            "subject": self.subject_edit.text().strip() or "Toán lớp 6",
+            "description": self.description_edit.toPlainText().strip(),
+        }
+        avoid = [q["prompt"] for q in self.question_bank]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            generated = ai_tutor.generate_question_batch(
+                api_key, temp_lesson, count=15, model=model, avoid_prompts=avoid
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        existing_prompts = {q["prompt"].strip().casefold() for q in self.question_bank}
+        added = 0
+        for q in generated:
+            key = q["prompt"].strip().casefold()
+            if key not in existing_prompts:
+                self.question_bank.append(q)
+                existing_prompts.add(key)
+                added += 1
+        self.update_bank_status()
+        QMessageBox.information(
+            self,
+            "Đã tạo câu hỏi thành công",
+            f"Gemini đã biên soạn và bổ sung {added} câu hỏi mới (tổng cộng {len(self.question_bank)} câu).\n"
+            "Hãy bấm Lưu để hoàn tất.",
+        )
+
+    def clear_bank(self):
+        self.question_bank = []
+        self.update_bank_status()
+
+    @guarded
+    def save(self):
+        title = self.title_edit.text().strip()
+        if not title:
+            raise ValueError("Cần nhập tên bài học AI.")
+        self.result_data = {
+            "title": title,
+            "subject": self.subject_edit.text().strip() or "Toán lớp 6",
+            "description": self.description_edit.toPlainText().strip(),
+            "visible": self.visible.isChecked(),
+            "target_questions": self.target_questions.value(),
+            "minutes": self.minutes.value(),
+            "question_bank": self.question_bank,
+            "random_order": bool(self.order_combo.currentData()),
+        }
+        self.accept()
+
+
+class AILessonTableWidget(QTableWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setColumnCount(7)
+        self.setHorizontalHeaderLabels(
+            ["STT", "Hiển thị", "Môn / Lớp", "Tên bài học", "Thứ tự câu hỏi", "Mục tiêu", "Kho câu hỏi"]
+        )
+        self.setShowGrid(True)
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.verticalHeader().setVisible(False)
+        self.horizontalHeader().setHighlightSections(False)
+        self.setColumnWidth(0, 48)
+        self.setColumnWidth(1, 78)
+        self.setColumnWidth(2, 105)
+        self.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.setColumnWidth(4, 120)
+        self.setColumnWidth(5, 95)
+        self.setColumnWidth(6, 105)
+
+    def setCurrentRow(self, row: int):
+        if 0 <= row < self.rowCount():
+            self.setCurrentCell(row, 0)
+            self.selectRow(row)
+        else:
+            self.clearSelection()
+
+    def clear(self):
+        self.setRowCount(0)
+
+
+class AIStudyDialog(QDialog):
+    """
+    Giao diện Học bài với AI dành cho học sinh:
+    - Chọn bài học từ danh sách các bài cha mẹ đã bật hiển thị.
+    - AI đưa ra từng câu hỏi:
+      + Trả lời đúng: +1 câu vào tiến độ. Khi đạt đủ số câu mục tiêu (ví dụ 10 câu) -> thưởng ngay thời gian máy tính!
+      + Trả lời sai: AI giải thích chi tiết từng bước, câu đó KHÔNG được tính điểm, và AI đưa ra câu hỏi tương tự khác.
+    """
+
+    def __init__(self, parent, store: Store, initial_lesson_id: int | None = None):
+        super().__init__(parent)
+        self.setWindowTitle("Học bài với Gia sư AI")
+        self.resize(920, 720)
+        self.store = store
+        self.outcome = None
+        self.lessons = store.ai_lessons(visible_only=True)
+        self.current_lesson: dict | None = None
+        self.current_question: dict | None = None
+        self.question_queue: list[dict] = []
+        self.asked_prompts: set[str] = set()
+        self.correct_count = 0
+        self.target_count = 10
+        self.awaiting_next = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
+
+        top_bar = QHBoxLayout()
+        lesson_label = QLabel("Chọn bài học:")
+        lesson_label.setObjectName("sectionTitle")
+        top_bar.addWidget(lesson_label)
+
+        self.lesson_combo = QComboBox()
+        progress = store.reward_progress()
+        first_available_index = -1
+        for idx, lesson in enumerate(self.lessons):
+            reward_min = store.reward_minutes(lesson["minutes"])
+            task_state = progress["tasks"].get(f"ai_lesson:{lesson['id']}", {})
+            order_text = "Ngẫu nhiên" if lesson.get("random_order", True) else "Theo thứ tự"
+            if task_state.get("attempt_limit_reached"):
+                label = (
+                    f"🔒 [Đã hoàn thành trong vòng này - Hãy chọn bài khác] "
+                    f"{lesson['subject']} · {lesson['title']}"
+                )
+            else:
+                if first_available_index == -1:
+                    first_available_index = idx
+                label = (
+                    f"{lesson['subject']} · {lesson['title']} "
+                    f"({order_text} · Đúng {lesson['target_questions']} câu -> +{reward_min} phút)"
+                )
+            self.lesson_combo.addItem(label, lesson["id"])
+            if task_state.get("attempt_limit_reached"):
+                model_item = self.lesson_combo.model().item(idx)
+                if model_item is not None:
+                    model_item.setEnabled(False)
+        if first_available_index >= 0:
+            self.lesson_combo.setCurrentIndex(first_available_index)
+        top_bar.addWidget(self.lesson_combo, 1)
+        self.start_lesson_btn = button("Bắt đầu bài học này", self.start_selected_lesson, top_bar)
+        self.start_lesson_btn.setObjectName("primary")
+        layout.addLayout(top_bar)
+
+        self.progress_banner = QLabel()
+        self.progress_banner.setObjectName("rewardSummary")
+        self.progress_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.progress_banner)
+
+        question_card = QFrame()
+        question_card.setObjectName("questionCard")
+        card_layout = QVBoxLayout(question_card)
+        card_layout.setContentsMargins(20, 18, 20, 18)
+        card_layout.setSpacing(12)
+
+        self.question_title = QLabel("Câu hỏi của Gia sư AI:")
+        self.question_title.setStyleSheet("font-weight: 700; color: #ffb454; font-size: 16px;")
+        card_layout.addWidget(self.question_title)
+
+        self.question_prompt = QLabel()
+        self.question_prompt.setWordWrap(True)
+        self.question_prompt.setTextFormat(Qt.TextFormat.PlainText)
+        self.question_prompt.setStyleSheet("font-size: 16px; line-height: 1.4;")
+        card_layout.addWidget(self.question_prompt)
+
+        self.choice_box = QComboBox()
+        self.choice_box.setVisible(False)
+        card_layout.addWidget(self.choice_box)
+
+        self.short_input = QLineEdit()
+        self.short_input.setPlaceholderText("Nhập đáp án hoặc kết quả bài làm của em tại đây...")
+        self.short_input.returnPressed.connect(self.on_primary_action)
+        card_layout.addWidget(self.short_input)
+
+        layout.addWidget(question_card)
+
+        feedback_label = QLabel("Lời giảng & Nhận xét của Gia sư AI:")
+        feedback_label.setObjectName("sectionTitle")
+        layout.addWidget(feedback_label)
+
+        self.feedback_box = QTextEdit()
+        self.feedback_box.setReadOnly(True)
+        self.feedback_box.setPlaceholderText(
+            "Sau khi em gửi câu trả lời, Gia sư AI sẽ kiểm tra và giải thích chi tiết tại đây..."
+        )
+        layout.addWidget(self.feedback_box, 1)
+
+        actions = QHBoxLayout()
+        self.action_button = button("Kiểm tra đáp án", self.on_primary_action, actions)
+        self.action_button.setObjectName("primary")
+        self.next_button = button("Câu hỏi tiếp theo →", self.load_next_question, actions)
+        self.next_button.setEnabled(False)
+        button("Quay lại màn hình chính", self.reject, actions)
+        layout.addLayout(actions)
+
+        if initial_lesson_id is not None:
+            idx = self.lesson_combo.findData(initial_lesson_id)
+            if idx >= 0:
+                self.lesson_combo.setCurrentIndex(idx)
+
+        if self.lessons:
+            self.start_selected_lesson()
+        else:
+            self.progress_banner.setText("Chưa có bài học AI nào được bật hiển thị.")
+            self.action_button.setEnabled(False)
+
+    def update_progress_banner(self):
+        if not self.current_lesson:
+            return
+        reward_min = self.store.reward_minutes(self.current_lesson["minutes"])
+        order_text = "Ngẫu nhiên" if self.current_lesson.get("random_order", True) else "Theo thứ tự"
+        ai_round = self.store.reward_progress().get("ai_round", 1)
+        self.progress_banner.setText(
+            f"Vòng AI {ai_round}  ·  Bài: {self.current_lesson['title']} ({order_text})  ·  "
+            f"Tiến độ: {self.correct_count} / {self.target_count} câu đúng  ·  "
+            f"Thưởng: +{reward_min} phút"
+        )
+
+    @guarded
+    def start_selected_lesson(self):
+        if not self.lessons:
+            return
+        lesson_id = self.lesson_combo.currentData()
+        lesson = self.store.ai_lesson(lesson_id)
+        self.store.require_reward(f"ai_lesson:{lesson['id']}")
+        self.current_lesson = lesson
+        self.correct_count = 0
+        self.target_count = lesson["target_questions"]
+        self.question_queue = list(lesson["question_bank"])
+        if lesson.get("random_order", True):
+            random.shuffle(self.question_queue)
+        self.asked_prompts = set()
+        self.feedback_box.clear()
+        self.update_progress_banner()
+        self.load_next_question()
+
+    def _ensure_questions_available(self):
+        if self.question_queue:
+            return
+        settings = self.store.settings()
+        api_key = settings.get("gemini_api_key", "").strip()
+        model = settings.get("gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL)
+        if api_key:
+            batch_size = max(10, self.target_count - self.correct_count + 4)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                new_questions = ai_tutor.generate_question_batch(
+                    api_key,
+                    self.current_lesson,
+                    count=batch_size,
+                    model=model,
+                    avoid_prompts=list(self.asked_prompts),
+                )
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.store.append_ai_lesson_questions(self.current_lesson["id"], new_questions)
+            self.current_lesson = self.store.ai_lesson(self.current_lesson["id"])
+            for q in new_questions:
+                if q["prompt"] not in self.asked_prompts:
+                    self.question_queue.append(q)
+            if not self.question_queue:
+                self.question_queue.extend(new_questions)
+        else:
+            bank = self.current_lesson.get("question_bank", [])
+            if not bank:
+                raise ValueError(
+                    "Bài học này chưa có câu hỏi lưu sẵn và cha mẹ chưa nhập Gemini API Key.\n"
+                    "Hãy nhờ cha mẹ nhập Gemini API Key trong mục Quản lý -> Học với AI."
+                )
+            self.asked_prompts.clear()
+            self.question_queue = list(bank)
+            if self.current_lesson.get("random_order", True):
+                random.shuffle(self.question_queue)
+
+    @guarded
+    def load_next_question(self):
+        if not self.current_lesson:
+            return
+        self._ensure_questions_available()
+        question = self.question_queue.pop(0)
+        self.current_question = question
+        self.asked_prompts.add(question["prompt"])
+        self.awaiting_next = False
+
+        self.question_title.setText(
+            f"Câu hỏi (Mục tiêu câu đúng thứ {self.correct_count + 1}/{self.target_count}):"
+        )
+        self.question_prompt.setText(question["prompt"])
+
+        if question["kind"] == "choice":
+            self.choice_box.clear()
+            self.choice_box.addItem("— Chọn đáp án của em —", -1)
+            for idx, choice in enumerate(question["choices"]):
+                self.choice_box.addItem(choice, idx)
+            self.choice_box.setVisible(True)
+            self.choice_box.setEnabled(True)
+            self.short_input.setVisible(False)
+        else:
+            self.choice_box.setVisible(False)
+            self.short_input.clear()
+            self.short_input.setVisible(True)
+            self.short_input.setEnabled(True)
+            self.short_input.setFocus()
+
+        self.action_button.setText("Kiểm tra đáp án")
+        self.action_button.setEnabled(True)
+        self.next_button.setEnabled(False)
+
+    def on_primary_action(self):
+        if self.awaiting_next:
+            self.load_next_question()
+        else:
+            self.check_current_answer()
+
+    @guarded
+    def check_current_answer(self):
+        if not self.current_lesson or not self.current_question:
+            return
+        q = self.current_question
+        if q["kind"] == "choice":
+            student_answer = self.choice_box.currentData()
+        else:
+            student_answer = self.short_input.text()
+
+        is_correct, local_feedback = ai_tutor.check_answer_locally(q, student_answer)
+        similar_question = None
+
+        if not is_correct and q["kind"] == "short":
+            settings = self.store.settings()
+            api_key = settings.get("gemini_api_key", "").strip()
+            model = settings.get("gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL)
+            if api_key:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    ai_eval = ai_tutor.evaluate_and_explain_with_ai(
+                        api_key,
+                        self.current_lesson,
+                        q,
+                        str(student_answer),
+                        model=model,
+                    )
+                    is_correct = ai_eval["correct"]
+                    local_feedback = ai_eval["feedback"]
+                    similar_question = ai_eval.get("similar_question")
+                except ValueError:
+                    # Fallback to local explanation if offline or quota exceeded
+                    pass
+                finally:
+                    QApplication.restoreOverrideCursor()
+
+            if not is_correct and not local_feedback:
+                accepted_display = ", ".join(q.get("accepted", []))
+                explanation = q.get("explanation", "")
+                local_feedback = (
+                    f"Câu trả lời '{student_answer}' chưa chính xác.\n"
+                    f"Đáp án đúng là: {accepted_display}."
+                )
+                if explanation:
+                    local_feedback += f"\n\nHướng dẫn cách giải:\n{explanation}"
+
+        self.choice_box.setEnabled(False)
+        self.short_input.setEnabled(False)
+
+        if is_correct:
+            self.correct_count += 1
+            self.update_progress_banner()
+            self.feedback_box.setPlainText(
+                f"✅ CHÍNH XÁC! (+1 câu đúng · Đã đạt {self.correct_count}/{self.target_count} câu)\n\n"
+                f"{local_feedback}"
+            )
+            if self.correct_count >= self.target_count:
+                minutes = self.store.reward_ai_lesson(self.current_lesson["id"])
+                self.outcome = {
+                    "status": "rewarded",
+                    "minutes": minutes,
+                    "correct_count": self.correct_count,
+                    "lesson_id": self.current_lesson["id"],
+                }
+                QMessageBox.information(
+                    self,
+                    "Hoàn thành xuất sắc bài học AI!",
+                    f"Chúc mừng em đã trả lời đúng đủ {self.target_count} câu hỏi của bài:\n"
+                    f"'{self.current_lesson['title']}'!\n\n"
+                    f"Em được thưởng thêm {minutes} phút sử dụng máy tính.",
+                )
+                self.accept()
+                return
+        else:
+            if similar_question:
+                # Insert AI's custom similar question right at the front of the queue
+                self.question_queue.insert(0, similar_question)
+                self.store.append_ai_lesson_questions(
+                    self.current_lesson["id"], [similar_question]
+                )
+            elif len(self.question_queue) == 0:
+                # Re-queue current question at the end if no other questions left
+                self.question_queue.append(q)
+            self.feedback_box.setPlainText(
+                f"❌ CHƯA ĐÚNG (Câu này không được tính điểm. Em hãy đọc kỹ lời giải bên dưới, "
+                f"Gia sư AI sẽ đưa ra một câu hỏi tương tự để em thử lại nhé!)\n\n"
+                f"{local_feedback}"
+            )
+
+        self.awaiting_next = True
+        self.action_button.setText("Làm câu tiếp theo →")
+        self.next_button.setEnabled(True)
+        self.action_button.setFocus()
+
+
 class ExerciseTableWidget(QTableWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -368,6 +916,7 @@ class ParentDialog(QDialog):
         self.build_settings(tabs)
         self.build_exercises(tabs)
         self.build_review(tabs)
+        self.build_ai_tutor(tabs)
         self.build_service_actions(layout)
         bottom = QHBoxLayout()
         button("Thu hồi thời gian thưởng", self.revoke, bottom).setObjectName("danger")
@@ -377,6 +926,7 @@ class ParentDialog(QDialog):
         layout.addLayout(bottom)
         self.refresh_exercises()
         self.refresh_pending()
+        self.refresh_ai_lessons()
 
     def build_reward_settings(self, tabs):
         page = QWidget()
@@ -426,6 +976,8 @@ class ParentDialog(QDialog):
         })
         self.typing_minutes.setEnabled(False)
         self.refresh_exercises()
+        if hasattr(self, "ai_lesson_list"):
+            self.refresh_ai_lessons()
         self.refresh_reward_summary()
         QMessageBox.information(self, "Đã lưu", "Thiết lập thưởng đã được lưu.")
 
@@ -670,6 +1222,214 @@ class ParentDialog(QDialog):
         tabs.addTab(page, "Duyệt bài")
         self.update_review_actions()
 
+    def build_ai_tutor(self, tabs):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        settings = self.store.settings()
+
+        config_form = QFormLayout()
+        api_row = QHBoxLayout()
+        self.gemini_api_key = QLineEdit(settings.get("gemini_api_key", ""))
+        self.gemini_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.gemini_api_key.setPlaceholderText("Nhập Gemini API Key (ví dụ AIzaSy...)")
+        api_row.addWidget(self.gemini_api_key, 1)
+        self.toggle_api_btn = button("Hiện / Ẩn", self.toggle_gemini_api_visibility, api_row)
+        config_form.addRow("Gemini API Key", api_row)
+
+        model_row = QHBoxLayout()
+        self.gemini_model = QComboBox()
+        current_model = settings.get("gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL)
+        for model_id, label in ai_tutor.GEMINI_MODELS:
+            self.gemini_model.addItem(f"{label} ({model_id})", model_id)
+        idx = self.gemini_model.findData(current_model)
+        if idx >= 0:
+            self.gemini_model.setCurrentIndex(idx)
+        model_row.addWidget(self.gemini_model, 1)
+
+        self.ai_target_questions = QSpinBox()
+        self.ai_target_questions.setRange(1, 100)
+        self.ai_target_questions.setSuffix(" câu đúng")
+        self.ai_target_questions.setValue(settings.get("ai_target_questions", 10))
+        model_row.addWidget(QLabel("Số câu đúng cần đạt:"))
+        model_row.addWidget(self.ai_target_questions)
+        button("Lưu cấu hình AI & Áp dụng số câu", self.save_ai_settings, model_row).setObjectName("primary")
+        config_form.addRow("Model & Mục tiêu", model_row)
+        layout.addLayout(config_form)
+
+        self.ai_lesson_list = AILessonTableWidget()
+        self.ai_lesson_list.cellDoubleClicked.connect(lambda row, col: self.edit_ai_lesson())
+        layout.addWidget(self.ai_lesson_list, 1)
+
+        actions = QHBoxLayout()
+        button("Thêm bài học AI", self.create_ai_lesson, actions).setObjectName("primary")
+        button("Sửa bài / Nạp tài liệu", self.edit_ai_lesson, actions)
+        button("Hiện / Ẩn bài học", self.toggle_ai_lesson, actions)
+        button("Đổi Ngẫu nhiên / Thứ tự", self.toggle_ai_lesson_order, actions)
+        button("Tạo trước lô 15 câu hỏi bằng AI", self.pregenerate_for_selected_lesson, actions)
+        button("Xóa bài học", self.delete_ai_lesson, actions).setObjectName("danger")
+        layout.addLayout(actions)
+
+        note = QLabel(
+            "Cơ chế Học với AI & Tiết kiệm chi phí tối đa:\n"
+            "• Khi con hoàn thành 1 bài học AI, bài đó sẽ tạm khóa trong vòng hiện tại để buộc con học sang bài khác; "
+            "khi hoàn thành hết các bài đang hiển thị thì vòng mới tự động mở lại từ đầu.\n"
+            "• Cha mẹ có thể chọn chế độ ra câu hỏi 'Ngẫu nhiên' (nhảy câu hỏi không theo thứ tự như một đề mới) "
+            "hoặc 'Theo thứ tự' (lần lượt câu 1, câu 2...).\n"
+            "• Có thể tải tài liệu/sách giáo khoa (.txt, .md) vào bài học và bấm 'Tạo trước lô 15 câu hỏi bằng AI': phần mềm chỉ gọi Gemini API 1 lần "
+            "để biên soạn sẵn cả bộ câu hỏi + lời giải và lưu vào máy."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("hint")
+        layout.addWidget(note)
+        tabs.addTab(page, "Học với AI")
+
+    def toggle_gemini_api_visibility(self):
+        if self.gemini_api_key.echoMode() == QLineEdit.EchoMode.Password:
+            self.gemini_api_key.setEchoMode(QLineEdit.EchoMode.Normal)
+        else:
+            self.gemini_api_key.setEchoMode(QLineEdit.EchoMode.Password)
+
+    @guarded
+    def save_ai_settings(self):
+        target = self.ai_target_questions.value()
+        self.store.configure({
+            "gemini_api_key": self.gemini_api_key.text().strip(),
+            "gemini_model": self.gemini_model.currentData(),
+            "ai_target_questions": target,
+        })
+        # Also update existing lessons' target_questions so parent's setting applies right away
+        for lesson in self.store.ai_lessons():
+            self.store.save_ai_lesson(
+                title=lesson["title"],
+                subject=lesson["subject"],
+                description=lesson["description"],
+                visible=lesson["visible"],
+                target_questions=target,
+                minutes=lesson["minutes"],
+                question_bank=lesson["question_bank"],
+                lesson_id=lesson["id"],
+                random_order=lesson.get("random_order", True),
+            )
+        self.refresh_ai_lessons()
+        QMessageBox.information(
+            self,
+            "Đã lưu cấu hình AI",
+            f"Đã lưu Gemini API Key, Model và áp dụng mục tiêu {target} câu đúng cho các bài học AI.",
+        )
+
+    def refresh_ai_lessons(self):
+        selected = self.ai_lesson_list.currentRow()
+        self.all_ai_lessons = self.store.ai_lessons()
+        self.ai_lesson_list.clear()
+        self.ai_lesson_list.setRowCount(len(self.all_ai_lessons))
+        for row, lesson in enumerate(self.all_ai_lessons):
+            stt_item = QTableWidgetItem(str(row + 1))
+            stt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.ai_lesson_list.setItem(row, 0, stt_item)
+
+            is_visible = lesson["visible"]
+            vis_item = QTableWidgetItem("Hiện" if is_visible else "Ẩn")
+            vis_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            vis_item.setForeground(QColor("#4eedc4") if is_visible else QColor("#8390a6"))
+            self.ai_lesson_list.setItem(row, 1, vis_item)
+
+            subj_item = QTableWidgetItem(lesson["subject"])
+            subj_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+            self.ai_lesson_list.setItem(row, 2, subj_item)
+
+            title_item = QTableWidgetItem(lesson["title"])
+            title_item.setTextAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
+            self.ai_lesson_list.setItem(row, 3, title_item)
+
+            is_random = lesson.get("random_order", True)
+            order_item = QTableWidgetItem("Ngẫu nhiên" if is_random else "Theo thứ tự")
+            order_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            order_item.setForeground(QColor("#ffb454") if is_random else QColor("#a7bdff"))
+            self.ai_lesson_list.setItem(row, 4, order_item)
+
+            target_item = QTableWidgetItem(f"{lesson['target_questions']} câu đúng")
+            target_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.ai_lesson_list.setItem(row, 5, target_item)
+
+            bank_item = QTableWidgetItem(f"{len(lesson['question_bank'])} câu sẵn")
+            bank_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.ai_lesson_list.setItem(row, 6, bank_item)
+
+        if self.all_ai_lessons:
+            target_row = max(0, min(selected, len(self.all_ai_lessons) - 1)) if selected >= 0 else 0
+            self.ai_lesson_list.setCurrentRow(target_row)
+
+    def selected_ai_lesson(self) -> dict:
+        index = self.ai_lesson_list.currentRow()
+        if index < 0 or index >= len(self.all_ai_lessons):
+            raise ValueError("Hãy chọn một bài học AI trong danh sách.")
+        return self.all_ai_lessons[index]
+
+    @guarded
+    def create_ai_lesson(self):
+        dialog = AILessonEditorDialog(
+            self, self.store, shared_reward=self.store.settings()["reward_minutes"] is not None
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.store.save_ai_lesson(**dialog.result_data)
+            self.refresh_ai_lessons()
+
+    @guarded
+    def edit_ai_lesson(self):
+        lesson = self.selected_ai_lesson()
+        dialog = AILessonEditorDialog(
+            self,
+            self.store,
+            lesson,
+            shared_reward=self.store.settings()["reward_minutes"] is not None,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.store.save_ai_lesson(**dialog.result_data, lesson_id=lesson["id"])
+            self.refresh_ai_lessons()
+
+    @guarded
+    def toggle_ai_lesson(self):
+        lesson = self.selected_ai_lesson()
+        self.store.set_ai_lesson_visible(lesson["id"], not lesson["visible"])
+        self.refresh_ai_lessons()
+
+    @guarded
+    def toggle_ai_lesson_order(self):
+        lesson = self.selected_ai_lesson()
+        self.store.set_ai_lesson_random_order(lesson["id"], not lesson.get("random_order", True))
+        self.refresh_ai_lessons()
+
+    @guarded
+    def delete_ai_lesson(self):
+        lesson = self.selected_ai_lesson()
+        if self.confirm("Xóa bài học AI", f"Bạn có chắc muốn xóa bài học '{lesson['title']}' không?"):
+            self.store.delete_ai_lesson(lesson["id"])
+            self.refresh_ai_lessons()
+
+    @guarded
+    def pregenerate_for_selected_lesson(self):
+        lesson = self.selected_ai_lesson()
+        api_key = self.gemini_api_key.text().strip() or self.store.settings().get("gemini_api_key", "")
+        model = self.gemini_model.currentData() or self.store.settings().get(
+            "gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL
+        )
+        avoid = [q["prompt"] for q in lesson["question_bank"]]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            generated = ai_tutor.generate_question_batch(
+                api_key, lesson, count=15, model=model, avoid_prompts=avoid
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        total = self.store.append_ai_lesson_questions(lesson["id"], generated)
+        self.refresh_ai_lessons()
+        QMessageBox.information(
+            self,
+            "Đã tạo lô câu hỏi AI",
+            f"Gemini đã biên soạn xong lô câu hỏi mới cho bài '{lesson['title']}'.\n"
+            f"Tổng số câu hỏi lưu sẵn trong bài này: {total} câu.",
+        )
+
     def refresh_pending(self):
         self.submissions = self.store.pending()
         self.pending_list.clear()
@@ -778,7 +1538,7 @@ class ParentDialog(QDialog):
         self.install_service_button.setEnabled(self.service_state is None)
         self.remove_service_button.setEnabled(self.service_state is not None)
         self.start_service_button.setEnabled(self.service_state in {"stopped", "paused"})
-        self.stop_service_button.setEnabled(self.service_state is not None)
+        self.stop_service_button.setEnabled(True)
 
     def confirm(self, title, text):
         return QMessageBox.question(
@@ -901,40 +1661,20 @@ class ParentDialog(QDialog):
     @guarded
     def stop_service(self):
         current = self.current_service_state()
-        if current is None:
-            QMessageBox.information(
-                self, "Service chưa cài đặt",
-                "Service Kidsroom chưa được cài đặt.\n"
-                "Dùng nút 'Đóng chương trình' nếu chỉ muốn đóng Kidsroom.",
-            )
-            self.refresh_service_status()
-            return
-        if not self.confirm(
-            "Dừng Kidsroom Service",
-            "Windows sẽ yêu cầu quyền quản trị để dừng service KidsroomService.exe; "
-            "sau khi service đã dừng, chương trình Kidsroom sẽ đóng.\n\n"
-            "Tiếp tục?",
-        ):
-            return
-        if not self.run_service_action("stop"):
-            return
-        QMessageBox.information(
-            self, "Đã dừng service",
-            "Windows đã dừng service Kidsroom. Chương trình Kidsroom sẽ đóng ngay bây giờ.",
-        )
+        if current not in (None, "stopped"):
+            try:
+                self.run_service_action("stop")
+            except (OSError, pywintypes.error):
+                LOG.exception("Could not stop service before exiting")
         self.exit_requested = True
+        self.service_timer.stop()
         if self.parent() and hasattr(self.parent(), "shutdown"):
             self.parent().shutdown()
         self.accept()
 
     def close_application(self):
-        if QMessageBox.question(
-            self, "Đóng chương trình",
-            "Bạn có chắc chắn muốn đóng hoàn toàn chương trình Kidsroom không?\n"
-            "Tiến trình Kidsroom.exe sẽ bị đóng lại.",
-        ) != QMessageBox.StandardButton.Yes:
-            return
         self.exit_requested = True
+        self.service_timer.stop()
         if self.parent() and hasattr(self.parent(), "shutdown"):
             self.parent().shutdown()
         self.accept()

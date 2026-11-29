@@ -16,7 +16,8 @@ android.permissions = INTERNET,WAKE_LOCK,REORDER_TASKS,FOREGROUND_SERVICE
 android.api = 34
 android.minapi = 24
 android.ndk = 25b
-android.archs = arm64-v8a, armeabi-v7a
+android.archs = arm64-v8a
+android.accept_sdk_license = True
 android.allow_backup = True
 
 [buildozer]

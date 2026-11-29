@@ -18,17 +18,48 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
 
       - name: Run Android unit tests
         working-directory: android_kidsroom
         run: python -m unittest discover -s tests -v
 
-      - name: Build Android APK with Buildozer
-        uses: ArtemSBulgakov/buildozer-action@v1
+      - name: Cache Buildozer Android SDK/NDK
+        uses: actions/cache@v4
         with:
-          command: buildozer android debug
-          workdir: android_kidsroom
-          buildozer_version: stable
+          path: |
+            ~/.buildozer
+            android_kidsroom/.buildozer
+          key: buildozer-${{ runner.os }}-v1-${{ hashFiles('android_kidsroom/buildozer.spec') }}
+          restore-keys: |
+            buildozer-${{ runner.os }}-v1-
+
+      - name: Install system dependencies for Buildozer & p4a
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git zip unzip autoconf libtool pkg-config \
+            zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 \
+            cmake libffi-dev libssl-dev automake libltdl-dev \
+            build-essential ccache patch
+
+      - name: Install Buildozer and Cython
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "cython<3.0" "setuptools<70" wheel buildozer
+
+      - name: Build Android APK with Buildozer
+        working-directory: android_kidsroom
+        env:
+          APP_ANDROID_ACCEPT_SDK_LICENSE: "1"
+        run: |
+          yes | buildozer android debug
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

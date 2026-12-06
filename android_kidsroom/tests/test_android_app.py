@@ -32,7 +32,8 @@ class AndroidKidsroomTests(unittest.TestCase):
 
         self.assertEqual(len(exams), len(BUNDLED_EXAMS))
         self.assertEqual(len(ai_lessons), len(BUNDLED_AI_LESSONS))
-        self.assertEqual(settings["typing_exe"], "android_builtin_typing")
+        self.assertEqual(settings["typing_exe"], "")
+        self.assertEqual(settings["typing_template"], "")
         self.assertEqual(settings["gemini_model"], "gemini-3.5-flash-lite")
 
     def test_mobile_ai_session_counts_only_correct_answers_and_rotates_lessons(self):
@@ -105,10 +106,10 @@ class AndroidKidsroomTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "rewarded")
         self.assertEqual(outcome["minutes"], 20)
 
-        # Built-in typing reward
-        typing_min = self.store.reward_typing(self.now + 10)
-        self.assertEqual(typing_min, 15)
-        self.assertEqual(self.store.reward_time(self.now + 10), 35 * 60)
+        # Typing practice is locked on Android
+        with self.assertRaises(ValueError):
+            self.store.reward_typing(self.now + 10)
+        self.assertEqual(self.store.reward_time(self.now + 10), 20 * 60)
 
     def test_platform_android_fallbacks_on_non_android(self):
         import ssl

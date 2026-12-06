@@ -69,12 +69,12 @@ class MobileSessionController:
     def seed_defaults(self):
         self.store.seed_exams(BUNDLED_EXAMS)
         self.store.seed_ai_lessons(BUNDLED_AI_LESSONS)
-        # Enable built-in mobile typing task by default on Android if not set
+        # Typing practice is currently locked on Android
         settings = self.store.settings()
-        if not settings["typing_exe"] and not settings["typing_template"]:
+        if settings["typing_exe"] or settings["typing_template"]:
             self.store.configure({
-                "typing_exe": "android_builtin_typing",
-                "typing_template": "android_builtin_template",
+                "typing_exe": "",
+                "typing_template": "",
             })
 
     def start_ai_session(self, lesson_id: int | None = None) -> dict:
@@ -503,7 +503,7 @@ def run_kivy_app():
                 )
             )
             self.message_label = Label(
-                text="Chọn đề bài, học với Gia sư AI hoặc luyện gõ phím để nhận thời gian thưởng!",
+                text="Chọn đề bài hoặc học với Gia sư AI để nhận thời gian thưởng!",
                 font_size="13sp",
                 color=(0.72, 0.77, 0.86, 1),
             )
@@ -539,7 +539,8 @@ def run_kivy_app():
             self.root_box.add_widget(actions1)
 
             actions2 = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(8))
-            self.typing_btn = make_btn("Luyện gõ phím", self.open_typing_popup)
+            self.typing_btn = make_btn("🔒 Luyện gõ phím (Đang khóa)", self.open_typing_popup)
+            self.typing_btn.disabled = True
             self.use_device_btn = make_btn("Sử dụng thiết bị", self.toggle_use_device, warn=True)
             actions2.add_widget(self.typing_btn)
             actions2.add_widget(self.use_device_btn)
@@ -649,7 +650,7 @@ def run_kivy_app():
             if not seconds:
                 self.show_alert(
                     "Không còn thời gian thưởng",
-                    "Em chưa có thời gian thưởng. Hãy làm đề bài, Học bài với AI hoặc Luyện gõ phím để nhận thưởng nhé!",
+                    "Em chưa có thời gian thưởng. Hãy làm đề bài hoặc Học bài với AI để nhận thưởng nhé!",
                 )
                 return
             self.controller.using_reward_time = True
@@ -758,11 +759,11 @@ def run_kivy_app():
             popup.open()
 
         def open_typing_popup(self):
-            try:
-                self.store.require_reward("typing")
-            except ValueError as err:
-                self.show_alert("Luyện gõ phím", str(err))
-                return
+            self.show_alert(
+                "Luyện gõ phím đang tạm khóa",
+                "Tính năng Luyện gõ phím hiện đang được khóa trên máy Android. Em hãy chọn Làm đề bài hoặc Học bài với AI nhé!",
+            )
+            return
 
             target_rounds = 3
             state = {"done": 0, "current": random.choice(TYPING_SENTENCES)}

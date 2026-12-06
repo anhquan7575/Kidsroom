@@ -6,7 +6,7 @@ import threading
 import time
 from pathlib import Path
 
-from kidsroom_android import ai_tutor, platform_android
+from kidsroom_android import __version__ as APP_VERSION, ai_tutor, drive_sync, platform_android, updater
 from kidsroom_android.ai_tutor import BUNDLED_AI_LESSONS
 from kidsroom_android.core import MAX_EXERCISE_ATTEMPTS, Store, validate_questions
 from kidsroom_android.exams import BUNDLED_EXAMS
@@ -40,6 +40,28 @@ class MobileSessionController:
         self.ai_asked_prompts: set[str] = set()
         self.ai_correct_count = 0
         self.ai_target_count = 10
+        self.available_update: dict | None = None
+
+    def check_for_update(self) -> dict:
+        repo = self.store.settings().get("update_repo", updater.DEFAULT_UPDATE_REPO)
+        info = updater.check_for_update(APP_VERSION, repo)
+        self.available_update = info
+        return info
+
+    def upload_to_drive(self, target: str, *, secret: str = "", include_api_key: bool = True) -> dict:
+        bundle = self.store.export_sync_bundle(include_api_key=include_api_key)
+        self.store.configure({
+            "sync_upload_target": target.strip(),
+            "sync_upload_secret": secret.strip(),
+        })
+        return drive_sync.upload_sync_bundle_to_drive(bundle, target, secret=secret)
+
+    def sync_from_drive(self, source: str | None = None, *, force: bool = False) -> dict:
+        url = (source if source is not None else self.store.settings().get("sync_download_url", "")).strip()
+        if not url:
+            raise ValueError("Chưa thiết lập đường dẫn Google Drive để đồng bộ.")
+        bundle = drive_sync.download_sync_bundle(url)
+        return self.store.apply_sync_bundle(bundle, force=force)
 
     def seed_defaults(self):
         self.store.seed_exams(BUNDLED_EXAMS)
@@ -263,7 +285,56 @@ def run_kivy_app():
 
             Clock.schedule_interval(self._tick, 1.0)
             Clock.schedule_once(lambda *_: self._check_initial_password(), 0.2)
+            if self.store.settings().get("auto_check_updates", True):
+                Clock.schedule_once(lambda *_: self._start_background_update_check(), 2.5)
+            Clock.schedule_once(lambda *_: self._start_background_drive_sync(), 3.5)
+            Clock.schedule_interval(lambda *_: self._start_background_drive_sync(), 15 * 60.0)
             return self.root_box
+
+        def _start_background_drive_sync(self):
+            if not self.store or self.controller.parent_open:
+                return
+            settings = self.store.settings()
+            source = settings.get("sync_download_url", "").strip()
+            if not settings.get("auto_sync_enabled", True) or not source:
+                return
+
+            def _worker():
+                try:
+                    bundle = drive_sync.download_sync_bundle(source)
+
+                    def _apply_on_main(*_):
+                        try:
+                            res = self.store.apply_sync_bundle(bundle, force=False)
+                            if res.get("updated"):
+                                self.refresh_learning_screen()
+                                self.message_label.text = "Đã tự động đồng bộ bài tập mới từ Google Drive!"
+                        except Exception:
+                            pass
+
+                    Clock.schedule_once(_apply_on_main, 0)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _start_background_update_check(self):
+            def _worker():
+                try:
+                    info = self.controller.check_for_update()
+                    if info.get("has_update"):
+                        Clock.schedule_once(
+                            lambda *_: setattr(
+                                self.parent_btn,
+                                "text",
+                                f"Cha mẹ · Bản mới v{info['latest_version']}",
+                            ),
+                            0,
+                        )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
 
         def on_stop(self):
             if self.store:
@@ -345,10 +416,10 @@ def run_kivy_app():
                     halign="left",
                 )
             )
-            parent_btn = make_btn("Cha mẹ · Quản lý", self.prompt_parent_login, height=dp(42))
-            parent_btn.size_hint_x = None
-            parent_btn.width = dp(165)
-            top.add_widget(parent_btn)
+            self.parent_btn = make_btn("Cha mẹ · Quản lý", self.prompt_parent_login, height=dp(42))
+            self.parent_btn.size_hint_x = None
+            self.parent_btn.width = dp(175)
+            top.add_widget(self.parent_btn)
             self.root_box.add_widget(top)
 
             hero = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(84), padding=dp(8))
@@ -1116,6 +1187,231 @@ def run_kivy_app():
             rev_box.add_widget(rev_scroll)
             tab_review.add_widget(rev_box)
             tabs.add_widget(tab_review)
+
+            # Tab 5: Cập nhật tự động
+            tab_update = TabbedPanelItem(text="Cập nhật")
+            upd_box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(8))
+            upd_box.add_widget(
+                make_wrapped_label(f"Phiên bản hiện tại: v{APP_VERSION}", bold=True, color=(0.31, 0.93, 0.77, 1))
+            )
+            auto_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
+            auto_cb = CheckBox(active=bool(settings.get("auto_check_updates", True)), size_hint_x=None, width=dp(36))
+            auto_row.add_widget(auto_cb)
+            auto_row.add_widget(make_wrapped_label("Tự động kiểm tra phiên bản mới khi mở ứng dụng", font_size="14sp"))
+            upd_box.add_widget(auto_row)
+
+            repo_in = TextInput(
+                text=settings.get("update_repo", updater.DEFAULT_UPDATE_REPO),
+                multiline=False,
+                hint_text="Kho GitHub (ví dụ: anhquan7575/Kidsroom)",
+                size_hint_y=None,
+                height=dp(42),
+            )
+            upd_box.add_widget(repo_in)
+
+            upd_status_lbl = make_wrapped_label(
+                self.controller.available_update["message"]
+                if self.controller.available_update
+                else "Bấm 'Kiểm tra cập nhật ngay' để kiểm tra phiên bản Android mới.",
+                bold=True,
+                color=(0.64, 0.94, 0.86, 1),
+            )
+            upd_box.add_widget(upd_status_lbl)
+
+            upd_notes_scroll = ScrollView()
+            upd_notes_lbl = make_wrapped_label(
+                self.controller.available_update.get("release_notes", "")
+                if self.controller.available_update
+                else "Ghi chú phát hành sẽ hiển thị tại đây."
+            )
+            upd_notes_scroll.add_widget(upd_notes_lbl)
+            upd_box.add_widget(upd_notes_scroll)
+
+            install_apk_btn = make_btn(
+                "Tải & Cài đặt bản mới (.apk)",
+                lambda: install_latest_apk(),
+                primary=True,
+                height=dp(44),
+            )
+            install_apk_btn.disabled = not bool(
+                self.controller.available_update and self.controller.available_update.get("has_update")
+            )
+
+            def save_upd_cfg():
+                try:
+                    repo_val = repo_in.text.strip() or updater.DEFAULT_UPDATE_REPO
+                    updater._validate_repo(repo_val)
+                    self.store.configure({
+                        "auto_check_updates": bool(auto_cb.active),
+                        "update_repo": repo_val,
+                    })
+                    self.show_alert("Đã lưu", "Đã lưu thiết lập cập nhật tự động.")
+                except ValueError as err:
+                    self.show_alert("Lỗi", str(err))
+
+            def run_upd_check():
+                upd_status_lbl.text = "Đang kiểm tra phiên bản mới từ GitHub..."
+                repo_val = repo_in.text.strip() or updater.DEFAULT_UPDATE_REPO
+
+                def _bg():
+                    try:
+                        info = updater.check_for_update(APP_VERSION, repo_val)
+                        self.controller.available_update = info
+
+                        def _ui(*_):
+                            upd_status_lbl.text = info.get("message", "")
+                            upd_notes_lbl.text = info.get("release_notes") or "Không có ghi chú phát hành."
+                            install_apk_btn.disabled = not bool(info.get("has_update"))
+                            if info.get("has_update"):
+                                self.parent_btn.text = f"Cha mẹ · Bản mới v{info['latest_version']}"
+                            else:
+                                self.parent_btn.text = "Cha mẹ · Quản lý"
+
+                        Clock.schedule_once(_ui, 0)
+                    except Exception as err:
+                        err_msg = str(err)
+                        Clock.schedule_once(lambda *_: setattr(upd_status_lbl, "text", f"Lỗi: {err_msg}"), 0)
+
+                threading.Thread(target=_bg, daemon=True).start()
+
+            def install_latest_apk():
+                info = self.controller.available_update
+                if not info or not info.get("has_update"):
+                    self.show_alert("Thông báo", "Hiện chưa có bản cập nhật mới.")
+                    return
+                target_url = info.get("download_url") or info.get("release_url")
+                if not platform_android.open_url_in_browser(target_url):
+                    self.show_alert("Liên kết tải bản mới", f"Hãy mở đường dẫn sau để tải file APK:\n{target_url}")
+
+            upd_actions = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+            upd_actions.add_widget(make_btn("Lưu cài đặt", save_upd_cfg, height=dp(44)))
+            upd_actions.add_widget(make_btn("Kiểm tra ngay", run_upd_check, primary=True, height=dp(44)))
+            upd_box.add_widget(upd_actions)
+            upd_box.add_widget(install_apk_btn)
+            tab_update.add_widget(upd_box)
+            tabs.add_widget(tab_update)
+
+            # Tab 6: Đồng bộ Google Drive
+            tab_drive = TabbedPanelItem(text="Google Drive")
+            drv_scroll = ScrollView()
+            drv_box = GridLayout(cols=1, spacing=dp(8), size_hint_y=None, padding=dp(10))
+            drv_box.bind(minimum_height=drv_box.setter("height"))
+
+            drv_box.add_widget(make_wrapped_label("1. Máy Cha mẹ — Tải dữ liệu lên Google Drive:", bold=True, color=(1, 0.74, 0.35, 1)))
+            up_target_in = TextInput(
+                text=settings.get("sync_upload_target", ""),
+                multiline=False,
+                hint_text="URL Google Apps Script (https://script.google.com/macros/s/.../exec)",
+                size_hint_y=None,
+                height=dp(42),
+            )
+            drv_box.add_widget(up_target_in)
+            up_secret_in = TextInput(
+                text=settings.get("sync_upload_secret", ""),
+                password=True,
+                multiline=False,
+                hint_text="Mã bảo mật (tùy chọn)",
+                size_hint_y=None,
+                height=dp(42),
+            )
+            drv_box.add_widget(up_secret_in)
+
+            drv_status = make_wrapped_label(
+                "Dán URL Google Drive vào mục 2 trên máy của con để tự động đồng bộ giống máy cha mẹ.",
+                color=(0.64, 0.94, 0.86, 1),
+            )
+
+            def do_upload_drive():
+                target_val = up_target_in.text.strip()
+                secret_val = up_secret_in.text.strip()
+                if not target_val:
+                    self.show_alert("Thiếu URL", "Hãy nhập URL Google Apps Script trước khi tải lên.")
+                    return
+                drv_status.text = "Đang tải dữ liệu lên Google Drive..."
+                bundle = self.store.export_sync_bundle(include_api_key=True)
+                self.store.configure({"sync_upload_target": target_val, "sync_upload_secret": secret_val})
+
+                def _bg():
+                    try:
+                        res = drive_sync.upload_sync_bundle_to_drive(bundle, target_val, secret=secret_val)
+                        msg = res.get("message", "Đã tải lên thành công!")
+                        Clock.schedule_once(lambda *_: (setattr(drv_status, "text", msg), self.show_alert("Đã tải lên Google Drive", msg)), 0)
+                    except Exception as err:
+                        emsg = str(err)
+                        Clock.schedule_once(lambda *_: (setattr(drv_status, "text", f"Lỗi: {emsg}"), self.show_alert("Lỗi tải lên", emsg)), 0)
+
+                threading.Thread(target=_bg, daemon=True).start()
+
+            drv_box.add_widget(make_btn("Tải dữ liệu lên Google Drive", do_upload_drive, primary=True, height=dp(44)))
+
+            drv_box.add_widget(make_wrapped_label("2. Máy của Con — Tự động đồng bộ từ Google Drive:", bold=True, color=(1, 0.74, 0.35, 1)))
+            dl_url_in = TextInput(
+                text=settings.get("sync_download_url", ""),
+                multiline=False,
+                hint_text="Link chia sẻ Google Drive (https://drive.google.com/file/d/.../view) hoặc URL Apps Script",
+                size_hint_y=None,
+                height=dp(42),
+            )
+            drv_box.add_widget(dl_url_in)
+
+            auto_sync_row = BoxLayout(size_hint_y=None, height=dp(36), spacing=dp(8))
+            auto_sync_cb = CheckBox(active=bool(settings.get("auto_sync_enabled", True)), size_hint_x=None, width=dp(36))
+            auto_sync_row.add_widget(auto_sync_cb)
+            auto_sync_row.add_widget(make_wrapped_label("Tự động đồng bộ dữ liệu mới từ Google Drive", font_size="14sp"))
+            drv_box.add_widget(auto_sync_row)
+
+            def save_drv_cfg():
+                self.store.configure({
+                    "sync_upload_target": up_target_in.text.strip(),
+                    "sync_upload_secret": up_secret_in.text.strip(),
+                    "sync_download_url": dl_url_in.text.strip(),
+                    "auto_sync_enabled": bool(auto_sync_cb.active),
+                })
+                self.show_alert("Đã lưu", "Đã lưu thiết lập đồng bộ Google Drive.")
+
+            def do_sync_drive_now():
+                src_val = dl_url_in.text.strip()
+                if not src_val:
+                    self.show_alert("Thiếu đường dẫn", "Hãy dán đường dẫn Google Drive trước khi đồng bộ.")
+                    return
+                self.store.configure({
+                    "sync_download_url": src_val,
+                    "auto_sync_enabled": bool(auto_sync_cb.active),
+                })
+                drv_status.text = "Đang tải dữ liệu đồng bộ từ Google Drive..."
+
+                def _bg():
+                    try:
+                        bundle = drive_sync.download_sync_bundle(src_val)
+
+                        def _apply(*_):
+                            try:
+                                res = self.store.apply_sync_bundle(bundle, force=True)
+                                refresh_ex_list()
+                                refresh_ai_list()
+                                self.refresh_learning_screen()
+                                drv_status.text = res["message"]
+                                self.show_alert("Đồng bộ thành công", res["message"])
+                            except Exception as err:
+                                drv_status.text = f"Lỗi: {err}"
+                                self.show_alert("Lỗi đồng bộ", str(err))
+
+                        Clock.schedule_once(_apply, 0)
+                    except Exception as err:
+                        emsg = str(err)
+                        Clock.schedule_once(lambda *_: (setattr(drv_status, "text", f"Lỗi: {emsg}"), self.show_alert("Lỗi đồng bộ", emsg)), 0)
+
+                threading.Thread(target=_bg, daemon=True).start()
+
+            drv_actions = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+            drv_actions.add_widget(make_btn("Lưu đường dẫn", save_drv_cfg, height=dp(44)))
+            drv_actions.add_widget(make_btn("Đồng bộ ngay", do_sync_drive_now, primary=True, height=dp(44)))
+            drv_box.add_widget(drv_actions)
+            drv_box.add_widget(drv_status)
+
+            drv_scroll.add_widget(drv_box)
+            tab_drive.add_widget(drv_scroll)
+            tabs.add_widget(tab_drive)
 
             box.add_widget(tabs)
 

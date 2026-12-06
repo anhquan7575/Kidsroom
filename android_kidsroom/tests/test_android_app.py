@@ -117,6 +117,76 @@ class AndroidKidsroomTests(unittest.TestCase):
         self.assertFalse(platform_android.open_android_home_screen())
         self.assertFalse(platform_android.bring_app_to_front())
 
+    def test_android_updater_check_and_controller_integration(self):
+        import io
+        from kidsroom_android import updater as android_updater
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        payload = json.dumps({
+            "tag_name": "v0.3.0",
+            "name": "Kidsroom v0.3.0",
+            "body": "Bản Android mới",
+            "html_url": "https://github.com/anhquan7575/Kidsroom/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "kidsroom-0.3.0-arm64-v8a-debug.apk",
+                    "browser_download_url": "https://example.com/kidsroom.apk",
+                    "size": 21000000,
+                }
+            ],
+        }).encode("utf-8")
+
+        with patch("urllib.request.urlopen", return_value=FakeResp(payload)):
+            info = self.controller.check_for_update()
+        self.assertTrue(info["has_update"])
+        self.assertEqual(info["latest_version"], "0.3.0")
+        self.assertEqual(info["asset_name"], "kidsroom-0.3.0-arm64-v8a-debug.apk")
+        self.assertTrue(android_updater.is_newer_version("0.3.0", "0.2.0"))
+
+    def test_android_google_drive_upload_and_auto_sync_between_parent_and_child(self):
+        child_db = Path(self.temp.name) / "child_android.sqlite3"
+        child_store = Store(child_db)
+        child_ctrl = MobileSessionController(child_store)
+        try:
+            self.store.configure({"daily_reward_limit": 5, "reward_minutes": 25})
+            self.store.save_exercise(
+                "Đề Android Cha Mẹ",
+                "Toán 6",
+                True,
+                25,
+                [{"kind": "short", "prompt": "4+4?", "accepted": ["8"]}],
+            )
+            self.store.save_ai_lesson(
+                "Bài AI Đồng Bộ",
+                "Toán lớp 6",
+                "Tài liệu",
+                True,
+                6,
+                25,
+                [{"kind": "short", "prompt": "3*3?", "accepted": ["9"], "explanation": "9"}],
+                random_order=False,
+            )
+            drive_dir = Path(self.temp.name) / "drive_share"
+            up = self.controller.upload_to_drive(str(drive_dir))
+            self.assertEqual(up["mode"], "local_drive")
+
+            # Child configures path and syncs
+            child_store.configure({"sync_download_url": up["path"]})
+            res = child_ctrl.sync_from_drive()
+            self.assertTrue(res["updated"])
+            self.assertEqual([e["title"] for e in child_store.exercises()], ["Đề Android Cha Mẹ"])
+            self.assertEqual([l["title"] for l in child_store.ai_lessons()], ["Bài AI Đồng Bộ"])
+            self.assertEqual(child_store.settings()["daily_reward_limit"], 5)
+            self.assertEqual(child_store.settings()["reward_minutes"], 25)
+        finally:
+            child_store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

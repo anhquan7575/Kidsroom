@@ -25,7 +25,8 @@ from kidsroom.runtime import external_dll_search
 from kidsroom.theme import apply_theme
 from kidsroom.vision import VisionWorker, foreground_region, load_template
 from kidsroom.widgets import (
-    AIStudyDialog, ExerciseDialog, ParentDialog, button, guarded, new_password,
+    AIStudyDialog, ExerciseDialog, ParentDialog, SyncDownloadWorker, UpdateCheckWorker,
+    button, guarded, new_password,
 )
 
 
@@ -79,6 +80,9 @@ class LearningWindow(QMainWindow):
         self.store = store
         self.data_dir = data_dir
         self.worker = None
+        self.update_worker = None
+        self.sync_worker = None
+        self.available_update = None
         self.typing_process = None
         self.typing_executable = ""
         self.parent_open = False
@@ -97,7 +101,7 @@ class LearningWindow(QMainWindow):
         brand.setObjectName("eyebrow")
         top.addWidget(brand)
         top.addStretch()
-        button("Cha mẹ · Quản lý", self.open_parent, top)
+        self.parent_button = button("Cha mẹ · Quản lý", self.open_parent, top)
         layout.addLayout(top)
         hero = QWidget()
         hero.setObjectName("hero")
@@ -167,6 +171,9 @@ class LearningWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.tick)
+        self.sync_timer = QTimer(self)
+        self.sync_timer.setInterval(15 * 60 * 1000)
+        self.sync_timer.timeout.connect(self.sync_data_in_background)
         app = QApplication.instance()
         app.screenAdded.connect(self.screen_added)
         app.screenRemoved.connect(self.rebuild_shields)
@@ -211,6 +218,66 @@ class LearningWindow(QMainWindow):
         else:
             self.timer.start()
             self.tick()
+        if self.store.settings().get("auto_check_updates", True):
+            QTimer.singleShot(3000, self.check_updates_in_background)
+        if self.store.settings().get("auto_sync_enabled", True) and self.store.settings().get("sync_download_url", "").strip():
+            QTimer.singleShot(4000, self.sync_data_in_background)
+        self.sync_timer.start()
+
+    def sync_data_in_background(self):
+        if self.shutting_down or self.parent_open:
+            return
+        if self.sync_worker and self.sync_worker.isRunning():
+            return
+        settings = self.store.settings()
+        source = settings.get("sync_download_url", "").strip()
+        if not settings.get("auto_sync_enabled", True) or not source:
+            return
+        worker = SyncDownloadWorker(source, self)
+        worker.completed.connect(self._on_background_sync_downloaded)
+        self.sync_worker = worker
+        worker.start()
+
+    def _on_background_sync_downloaded(self, bundle: dict):
+        if self.shutting_down:
+            return
+        try:
+            result = self.store.apply_sync_bundle(bundle, force=False)
+        except (ValueError, sqlite3.Error):
+            LOG.exception("Background Google Drive sync failed while applying bundle")
+            return
+        if result.get("updated"):
+            self.refresh()
+            if self.tray.isVisible():
+                self.tray.showMessage(
+                    "Đã đồng bộ dữ liệu mới",
+                    result["message"],
+                    QSystemTrayIcon.MessageIcon.Information,
+                    6000,
+                )
+
+    def check_updates_in_background(self):
+        if self.shutting_down or (self.update_worker and self.update_worker.isRunning()):
+            return
+        repo = self.store.settings().get("update_repo", "anhquan7575/Kidsroom")
+        worker = UpdateCheckWorker(repo, self)
+        worker.finished_check.connect(self._on_background_update_checked)
+        self.update_worker = worker
+        worker.start()
+
+    def _on_background_update_checked(self, info: dict):
+        if self.shutting_down:
+            return
+        if info.get("has_update"):
+            self.available_update = info
+            self.parent_button.setText(f"Cha mẹ · Có bản mới v{info['latest_version']}!")
+            if self.tray.isVisible():
+                self.tray.showMessage(
+                    "Kidsroom có phiên bản mới",
+                    f"Phiên bản v{info['latest_version']} đã sẵn sàng. Cha mẹ vào Quản lý -> Cập nhật để nâng cấp.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    8000,
+                )
 
     @guarded
     def setup_password(self):
@@ -560,9 +627,19 @@ class LearningWindow(QMainWindow):
             for shield in self.shields:
                 shield.hide()
             self.stop_worker()
-            dialog = ParentDialog(self, self.store, self.data_dir)
+            dialog = ParentDialog(
+                self, self.store, self.data_dir, available_update=self.available_update
+            )
             dialog.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
             dialog.exec()
+            if dialog.latest_update_info:
+                self.available_update = dialog.latest_update_info
+                if self.available_update.get("has_update"):
+                    self.parent_button.setText(
+                        f"Cha mẹ · Có bản mới v{self.available_update['latest_version']}!"
+                    )
+                else:
+                    self.parent_button.setText("Cha mẹ · Quản lý")
             if dialog.exit_requested and not self.shutting_down:
                 self.shutdown()
         finally:
@@ -577,6 +654,11 @@ class LearningWindow(QMainWindow):
             return
         self.shutting_down = True
         self.stop_worker()
+        if self.update_worker and self.update_worker.isRunning():
+            self.update_worker.wait(2000)
+        if self.sync_worker and self.sync_worker.isRunning():
+            self.sync_worker.wait(2000)
+        self.sync_timer.stop()
         self.timer.stop()
         self.tray.hide()
         self.panel.hide()

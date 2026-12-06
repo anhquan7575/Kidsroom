@@ -25,6 +25,12 @@ DEFAULT_SETTINGS = {
     "gemini_api_key": "",
     "gemini_model": "gemini-3.5-flash-lite",
     "ai_target_questions": 10,
+    "auto_check_updates": True,
+    "update_repo": "anhquan7575/Kidsroom",
+    "sync_upload_target": "",
+    "sync_upload_secret": "",
+    "sync_download_url": "",
+    "auto_sync_enabled": True,
 }
 MAX_EXERCISE_ATTEMPTS = 2
 
@@ -349,6 +355,16 @@ class Store:
         if "gemini_model" in settings:
             if not isinstance(settings["gemini_model"], str) or not settings["gemini_model"].strip():
                 raise ValueError("Tên model Gemini không hợp lệ.")
+        if "auto_check_updates" in settings and not isinstance(settings["auto_check_updates"], bool):
+            raise ValueError("Tùy chọn tự động kiểm tra cập nhật phải là True hoặc False.")
+        if "update_repo" in settings:
+            if not isinstance(settings["update_repo"], str) or not settings["update_repo"].strip():
+                raise ValueError("Tên kho GitHub cập nhật không hợp lệ.")
+        if "auto_sync_enabled" in settings and not isinstance(settings["auto_sync_enabled"], bool):
+            raise ValueError("Tùy chọn tự động đồng bộ phải là True hoặc False.")
+        for key in ("sync_upload_target", "sync_upload_secret", "sync_download_url"):
+            if key in settings and not isinstance(settings[key], str):
+                raise ValueError("Đường dẫn hoặc mã đồng bộ phải là chuỗi văn bản.")
         with self.transaction():
             for key, value in settings.items():
                 self._set(key, value)
@@ -705,6 +721,228 @@ class Store:
             self._grant(task, minutes, now)
             self._record_ai_lesson_completion(lesson_id)
         return minutes
+
+    def export_sync_bundle(self, *, include_api_key: bool = True) -> dict:
+        from kidsroom.drive_sync import SYNC_SCHEMA_VERSION, compute_bundle_hash
+
+        current_settings = self.settings()
+        synced_settings = {
+            "daily_reward_limit": current_settings["daily_reward_limit"],
+            "reward_minutes": current_settings["reward_minutes"],
+            "typing_minutes": current_settings["typing_minutes"],
+            "ai_target_questions": current_settings["ai_target_questions"],
+            "gemini_model": current_settings["gemini_model"],
+        }
+        if include_api_key:
+            synced_settings["gemini_api_key"] = current_settings["gemini_api_key"]
+
+        synced_exercises = [
+            {
+                "title": ex["title"],
+                "subject": ex["subject"],
+                "minutes": ex["minutes"],
+                "visible": ex["visible"],
+                "questions": ex["questions"],
+            }
+            for ex in self.exercises()
+        ]
+        synced_ai_lessons = [
+            {
+                "title": lesson["title"],
+                "subject": lesson["subject"],
+                "description": lesson["description"],
+                "visible": lesson["visible"],
+                "target_questions": lesson["target_questions"],
+                "minutes": lesson["minutes"],
+                "random_order": lesson.get("random_order", True),
+                "question_bank": lesson["question_bank"],
+            }
+            for lesson in self.ai_lessons()
+        ]
+        content_hash = compute_bundle_hash(synced_settings, synced_exercises, synced_ai_lessons)
+        return {
+            "schema_version": SYNC_SCHEMA_VERSION,
+            "app": "kidsroom",
+            "exported_at": time.time(),
+            "content_hash": content_hash,
+            "seeded_exams": self.get("seeded_exams", []),
+            "seeded_ai_lessons": self.get("seeded_ai_lessons", []),
+            "settings": synced_settings,
+            "exercises": synced_exercises,
+            "ai_lessons": synced_ai_lessons,
+        }
+
+    def apply_sync_bundle(self, bundle: dict, *, force: bool = False) -> dict:
+        from kidsroom.ai_tutor import validate_ai_question_bank
+        from kidsroom.drive_sync import compute_bundle_hash, validate_sync_bundle
+
+        validate_sync_bundle(bundle)
+        raw_settings = bundle["settings"]
+        parsed_exercises = [parse_exam(ex) for ex in bundle["exercises"]]
+        parsed_lessons = []
+        for item in bundle["ai_lessons"]:
+            if not isinstance(item, dict):
+                raise ValueError("Bài học AI trong tệp đồng bộ không hợp lệ.")
+            title = replace_superscripts(str(item.get("title", "")).strip())
+            if not title:
+                raise ValueError("Bài học AI trong tệp đồng bộ thiếu tiêu đề.")
+            subject = replace_superscripts(str(item.get("subject", "Toán lớp 6")).strip())
+            description = replace_superscripts(str(item.get("description", "")).strip())
+            visible = bool(item.get("visible", True))
+            target_q = int(item.get("target_questions", 10))
+            if not 1 <= target_q <= 100:
+                raise ValueError("Số câu hỏi mục tiêu của bài học AI không hợp lệ.")
+            mins = int(item.get("minutes", 15))
+            minutes_value(mins)
+            random_order = bool(item.get("random_order", True))
+            bank = validate_ai_question_bank(item.get("question_bank") or [])
+            parsed_lessons.append({
+                "title": title,
+                "subject": subject,
+                "description": description,
+                "visible": visible,
+                "target_questions": target_q,
+                "minutes": mins,
+                "random_order": random_order,
+                "question_bank": bank,
+            })
+
+        # Validate synced settings before modifying DB
+        settings_to_apply = {}
+        if "daily_reward_limit" in raw_settings:
+            limit = raw_settings["daily_reward_limit"]
+            if type(limit) is not int or not 0 <= limit <= 100:
+                raise ValueError("Giới hạn thưởng trong tệp đồng bộ không hợp lệ.")
+            settings_to_apply["daily_reward_limit"] = limit
+        if "reward_minutes" in raw_settings:
+            rm = raw_settings["reward_minutes"]
+            if rm is not None:
+                minutes_value(rm)
+            settings_to_apply["reward_minutes"] = rm
+        if "typing_minutes" in raw_settings:
+            minutes_value(raw_settings["typing_minutes"])
+            settings_to_apply["typing_minutes"] = raw_settings["typing_minutes"]
+        if "ai_target_questions" in raw_settings:
+            tq = raw_settings["ai_target_questions"]
+            if type(tq) is not int or not 1 <= tq <= 100:
+                raise ValueError("Số câu đúng AI trong tệp đồng bộ không hợp lệ.")
+            settings_to_apply["ai_target_questions"] = tq
+        if "gemini_model" in raw_settings and isinstance(raw_settings["gemini_model"], str) and raw_settings["gemini_model"].strip():
+            settings_to_apply["gemini_model"] = raw_settings["gemini_model"].strip()
+        if "gemini_api_key" in raw_settings and isinstance(raw_settings["gemini_api_key"], str):
+            settings_to_apply["gemini_api_key"] = raw_settings["gemini_api_key"]
+
+        content_hash = str(
+            bundle.get("content_hash")
+            or compute_bundle_hash(raw_settings, bundle["exercises"], bundle["ai_lessons"])
+        )
+        if not force and self.get("last_sync_hash") == content_hash:
+            return {
+                "updated": False,
+                "exercises_count": len(parsed_exercises),
+                "ai_lessons_count": len(parsed_lessons),
+                "content_hash": content_hash,
+                "message": "Dữ liệu trên máy đã là bản mới nhất, không có thay đổi mới.",
+            }
+
+        with self.transaction():
+            for key, value in settings_to_apply.items():
+                if key == "reward_minutes" and value is None:
+                    self.db.execute("DELETE FROM settings WHERE key='reward_minutes'")
+                else:
+                    self._set(key, value)
+
+            # Sync exercises preserving IDs for matching (title, subject)
+            existing_ex: dict[tuple[str, str], list[int]] = {}
+            for ex in self.exercises():
+                existing_ex.setdefault((ex["title"], ex["subject"]), []).append(ex["id"])
+            kept_ex_ids: set[int] = set()
+            for ex in parsed_exercises:
+                key = (ex["title"].strip(), ex["subject"].strip())
+                matched = existing_ex.get(key)
+                values = (
+                    ex["title"].strip(),
+                    ex["subject"].strip(),
+                    int(ex["visible"]),
+                    ex["minutes"],
+                    json.dumps(ex["questions"], ensure_ascii=False),
+                )
+                if matched:
+                    ex_id = matched.pop(0)
+                    self.db.execute(
+                        "UPDATE exercises SET title=?,subject=?,visible=?,minutes=?,questions=? WHERE id=?",
+                        (*values, ex_id),
+                    )
+                    kept_ex_ids.add(ex_id)
+                else:
+                    cur = self.db.execute(
+                        "INSERT INTO exercises(title,subject,visible,minutes,questions) VALUES (?,?,?,?,?)",
+                        values,
+                    )
+                    kept_ex_ids.add(cur.lastrowid)
+            for row in list(self.db.execute("SELECT id FROM exercises")):
+                if row["id"] not in kept_ex_ids:
+                    self.db.execute("DELETE FROM exercises WHERE id=?", (row["id"],))
+                    self.db.execute("DELETE FROM exercise_attempts WHERE exercise_id=?", (row["id"],))
+
+            # Sync AI lessons preserving IDs for matching (title, subject)
+            existing_ai: dict[tuple[str, str], list[int]] = {}
+            for lesson in self.ai_lessons():
+                existing_ai.setdefault((lesson["title"], lesson["subject"]), []).append(lesson["id"])
+            kept_ai_ids: set[int] = set()
+            for lesson in parsed_lessons:
+                key = (lesson["title"], lesson["subject"])
+                matched = existing_ai.get(key)
+                values = (
+                    lesson["title"],
+                    lesson["subject"],
+                    lesson["description"],
+                    int(lesson["visible"]),
+                    lesson["target_questions"],
+                    lesson["minutes"],
+                    json.dumps(lesson["question_bank"], ensure_ascii=False),
+                    int(lesson["random_order"]),
+                )
+                if matched:
+                    lid = matched.pop(0)
+                    self.db.execute(
+                        "UPDATE ai_lessons SET title=?,subject=?,description=?,visible=?,target_questions=?,minutes=?,question_bank=?,random_order=? WHERE id=?",
+                        (*values, lid),
+                    )
+                    kept_ai_ids.add(lid)
+                else:
+                    cur = self.db.execute(
+                        "INSERT INTO ai_lessons(title,subject,description,visible,target_questions,minutes,question_bank,random_order) VALUES (?,?,?,?,?,?,?,?)",
+                        values,
+                    )
+                    kept_ai_ids.add(cur.lastrowid)
+            for row in list(self.db.execute("SELECT id FROM ai_lessons")):
+                if row["id"] not in kept_ai_ids:
+                    self.db.execute("DELETE FROM ai_lessons WHERE id=?", (row["id"],))
+                    self.db.execute("DELETE FROM ai_lesson_completions WHERE lesson_id=?", (row["id"],))
+
+            if isinstance(bundle.get("seeded_exams"), list):
+                merged = list(dict.fromkeys(self.get("seeded_exams", []) + bundle["seeded_exams"]))
+                self._set("seeded_exams", merged)
+            if isinstance(bundle.get("seeded_ai_lessons"), list):
+                merged_ai = list(dict.fromkeys(self.get("seeded_ai_lessons", []) + bundle["seeded_ai_lessons"]))
+                self._set("seeded_ai_lessons", merged_ai)
+
+            self._complete_exam_round_if_ready()
+            self._complete_ai_round_if_ready()
+            self._set("last_sync_hash", content_hash)
+            self._set("last_sync_time", time.time())
+
+        return {
+            "updated": True,
+            "exercises_count": len(parsed_exercises),
+            "ai_lessons_count": len(parsed_lessons),
+            "content_hash": content_hash,
+            "message": (
+                f"Đồng bộ thành công! Đã cập nhật {len(parsed_exercises)} đề bài và "
+                f"{len(parsed_lessons)} bài học AI giống máy của cha mẹ."
+            ),
+        }
 
     @staticmethod
     def day(now: float) -> str:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kidsroom"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local learning and screen-time companion for Windows families"
 requires-python = ">=3.11"
 dependencies = [

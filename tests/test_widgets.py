@@ -728,6 +728,67 @@ class WidgetTests(unittest.TestCase):
         self.assertFalse(self.store.ai_lessons()[0]["random_order"])
         self.assertEqual(dialog.ai_lesson_list.item(0, 4).text(), "Theo thứ tự")
 
+    def test_parent_update_tab_saves_settings_and_displays_available_update(self):
+        fake_update = {
+            "has_update": True,
+            "current_version": "0.1.0",
+            "latest_version": "0.2.0",
+            "tag_name": "v0.2.0",
+            "release_name": "Kidsroom 0.2.0",
+            "release_notes": "Thêm cập nhật tự động.",
+            "release_url": "https://github.com/anhquan7575/Kidsroom/releases/tag/v0.2.0",
+            "asset_name": "Kidsroom-0.2.0-Windows-x64.zip",
+            "download_url": "https://example.com/Kidsroom-0.2.0-Windows-x64.zip",
+            "asset_size": 1000,
+            "message": "Đã có phiên bản mới v0.2.0!",
+        }
+        dialog = self.keep(ParentDialog(None, self.store, self.root, available_update=fake_update))
+        tabs = dialog.findChild(QTabWidget)
+        self.assertIn("Cập nhật", tabs.tabText(5))
+        self.assertTrue(dialog.install_update_button.isEnabled())
+        self.assertIn("0.2.0", dialog.update_status_label.text())
+        self.assertIn("Thêm cập nhật tự động.", dialog.update_notes.toPlainText())
+
+        dialog.auto_check_updates.setChecked(False)
+        dialog.update_repo_edit.setText("anhquan7575/Kidsroom")
+        with patch("kidsroom.widgets.QMessageBox.information"):
+            dialog.save_update_settings()
+        self.assertFalse(self.store.settings()["auto_check_updates"])
+        self.assertEqual(self.store.settings()["update_repo"], "anhquan7575/Kidsroom")
+
+    def test_parent_google_drive_tab_saves_settings_and_applies_downloaded_sync(self):
+        dialog = self.keep(ParentDialog(None, self.store, self.root))
+        tabs = dialog.findChild(QTabWidget)
+        self.assertEqual(tabs.tabText(6), "Google Drive")
+
+        dialog.sync_upload_target_edit.setText("https://script.google.com/macros/s/TEST/exec")
+        dialog.sync_download_url_edit.setText("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view")
+        dialog.auto_sync_checkbox.setChecked(True)
+        with patch("kidsroom.widgets.QMessageBox.information"):
+            dialog.save_sync_settings()
+        s = self.store.settings()
+        self.assertEqual(s["sync_upload_target"], "https://script.google.com/macros/s/TEST/exec")
+        self.assertEqual(s["sync_download_url"], "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view")
+        self.assertTrue(s["auto_sync_enabled"])
+
+        # Apply a synced bundle directly through the callback
+        parent_store = Store(self.root / "remote_parent.sqlite3")
+        try:
+            parent_store.save_exercise(
+                "Đề Đồng Bộ Drive",
+                "Toán 6",
+                True,
+                25,
+                [{"kind": "short", "prompt": "5+5?", "accepted": ["10"]}],
+            )
+            bundle = parent_store.export_sync_bundle()
+        finally:
+            parent_store.close()
+
+        with patch("kidsroom.widgets.QMessageBox.information"):
+            dialog._on_drive_download_completed(bundle)
+        self.assertEqual([e["title"] for e in self.store.exercises()], ["Đề Đồng Bộ Drive"])
+
 
 if __name__ == "__main__":
     unittest.main()

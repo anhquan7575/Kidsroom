@@ -8,22 +8,97 @@ import random
 import shutil
 import sqlite3
 import sys
+import webbrowser
 
 import cv2
 import pywintypes
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QPushButton,
-    QScrollArea, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout, QWidget,
+    QInputDialog, QLabel, QLineEdit, QListWidget, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem,
+    QTextEdit, QVBoxLayout, QWidget,
 )
 
-from kidsroom import ai_tutor, service_control
+from kidsroom import __version__ as APP_VERSION, ai_tutor, drive_sync, service_control, updater
 from kidsroom.core import MAX_EXERCISE_ATTEMPTS, Store, validate_questions
 from kidsroom.vision import load_template
+
+
+class SyncUploadWorker(QThread):
+    completed = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, bundle: dict, target: str, secret: str = "", parent=None):
+        super().__init__(parent)
+        self.bundle = bundle
+        self.target = target
+        self.secret = secret
+
+    def run(self):
+        try:
+            result = drive_sync.upload_sync_bundle_to_drive(
+                self.bundle, self.target, secret=self.secret
+            )
+            self.completed.emit(result)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class SyncDownloadWorker(QThread):
+    completed = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, source: str, parent=None):
+        super().__init__(parent)
+        self.source = source
+
+    def run(self):
+        try:
+            bundle = drive_sync.download_sync_bundle(self.source)
+            self.completed.emit(bundle)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class UpdateCheckWorker(QThread):
+    finished_check = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, repo: str, parent=None):
+        super().__init__(parent)
+        self.repo = repo
+
+    def run(self):
+        try:
+            info = updater.check_for_update(APP_VERSION, self.repo, platform_name="windows")
+            self.finished_check.emit(info)
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int, int)
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, download_url: str, dest_path: Path, parent=None):
+        super().__init__(parent)
+        self.download_url = download_url
+        self.dest_path = Path(dest_path)
+
+    def run(self):
+        try:
+            saved = updater.download_update_asset(
+                self.download_url,
+                self.dest_path,
+                progress_callback=lambda done, total: self.progress.emit(done, total),
+            )
+            self.completed.emit(str(saved))
+        except Exception as error:
+            self.failed.emit(str(error))
 
 
 LOG = logging.getLogger(__name__)
@@ -892,14 +967,19 @@ class ExerciseTableWidget(QTableWidget):
 
 
 class ParentDialog(QDialog):
-    def __init__(self, parent, store: Store, data_dir: Path):
+    def __init__(self, parent, store: Store, data_dir: Path, available_update: dict | None = None):
         super().__init__(parent)
-        self.setWindowTitle("Quản lý của cha mẹ")
+        self.setWindowTitle(f"Quản lý của cha mẹ · Kidsroom v{APP_VERSION}")
         self.resize(1000, 700)
         self.store = store
         self.data_dir = data_dir
         self.exit_requested = False
         self.submissions = []
+        self.latest_update_info: dict | None = available_update
+        self.update_check_worker: UpdateCheckWorker | None = None
+        self.update_download_worker: UpdateDownloadWorker | None = None
+        self.sync_upload_worker: SyncUploadWorker | None = None
+        self.sync_download_worker: SyncDownloadWorker | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(18)
@@ -917,6 +997,8 @@ class ParentDialog(QDialog):
         self.build_exercises(tabs)
         self.build_review(tabs)
         self.build_ai_tutor(tabs)
+        self.build_updates(tabs)
+        self.build_drive_sync(tabs)
         self.build_service_actions(layout)
         bottom = QHBoxLayout()
         button("Thu hồi thời gian thưởng", self.revoke, bottom).setObjectName("danger")
@@ -1429,6 +1511,469 @@ class ParentDialog(QDialog):
             f"Gemini đã biên soạn xong lô câu hỏi mới cho bài '{lesson['title']}'.\n"
             f"Tổng số câu hỏi lưu sẵn trong bài này: {total} câu.",
         )
+
+    def build_updates(self, tabs):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        settings = self.store.settings()
+
+        form = QFormLayout()
+        version_lbl = QLabel(f"v{APP_VERSION}")
+        version_lbl.setStyleSheet("font-weight: 700; color: #4eedc4;")
+        form.addRow("Phiên bản đang cài đặt", version_lbl)
+
+        self.auto_check_updates = QCheckBox("Tự động kiểm tra phiên bản mới khi khởi động chương trình")
+        self.auto_check_updates.setChecked(bool(settings.get("auto_check_updates", True)))
+        form.addRow(self.auto_check_updates)
+
+        repo_row = QHBoxLayout()
+        self.update_repo_edit = QLineEdit(settings.get("update_repo", updater.DEFAULT_UPDATE_REPO))
+        self.update_repo_edit.setPlaceholderText("Ví dụ: anhquan7575/Kidsroom")
+        repo_row.addWidget(self.update_repo_edit, 1)
+        button("Lưu thiết lập cập nhật", self.save_update_settings, repo_row)
+        form.addRow("Kho GitHub phát hành", repo_row)
+        layout.addLayout(form)
+
+        self.update_status_label = QLabel(
+            "Bấm 'Kiểm tra cập nhật ngay' để kiểm tra phiên bản mới trên GitHub Releases."
+        )
+        self.update_status_label.setObjectName("rewardSummary")
+        self.update_status_label.setWordWrap(True)
+        layout.addWidget(self.update_status_label)
+
+        self.update_progress = QProgressBar()
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(0)
+        self.update_progress.setVisible(False)
+        layout.addWidget(self.update_progress)
+
+        self.update_notes = QTextEdit()
+        self.update_notes.setReadOnly(True)
+        self.update_notes.setPlaceholderText("Ghi chú phát hành (Release Notes) của phiên bản mới sẽ hiển thị tại đây...")
+        layout.addWidget(self.update_notes, 1)
+
+        actions = QHBoxLayout()
+        self.check_update_button = button("Kiểm tra cập nhật ngay", self.check_updates_now, actions)
+        self.check_update_button.setObjectName("primary")
+        self.install_update_button = button("Tải và cập nhật tự động", self.download_and_install_update, actions)
+        self.install_update_button.setObjectName("primary")
+        self.install_update_button.setEnabled(False)
+        self.open_release_button = button("Mở trang phát hành", self.open_release_page, actions)
+        actions.addStretch()
+        layout.addLayout(actions)
+
+        note = QLabel(
+            "Cơ chế cập nhật tự động:\n"
+            "• Khi có phiên bản mới phát hành trên GitHub Releases, phần mềm sẽ thông báo cho cha mẹ ở góc trên.\n"
+            "• Khi bấm 'Tải và cập nhật tự động', Kidsroom sẽ tải gói mới, tự động giữ nguyên toàn bộ dữ liệu học tập "
+            "(thư mục data/), thay thế tệp chương trình và khởi động lại phiên bản mới."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("hint")
+        layout.addWidget(note)
+
+        tab_title = "Cập nhật (Mới!)" if (self.latest_update_info and self.latest_update_info.get("has_update")) else "Cập nhật"
+        tabs.addTab(page, tab_title)
+        if self.latest_update_info:
+            self._apply_update_check_result(self.latest_update_info)
+
+    @guarded
+    def save_update_settings(self):
+        repo = self.update_repo_edit.text().strip() or updater.DEFAULT_UPDATE_REPO
+        updater._validate_repo(repo)
+        self.store.configure({
+            "auto_check_updates": self.auto_check_updates.isChecked(),
+            "update_repo": repo,
+        })
+        self.update_repo_edit.setText(repo)
+        QMessageBox.information(self, "Đã lưu", "Thiết lập cập nhật tự động đã được lưu.")
+
+    @guarded
+    def check_updates_now(self):
+        if self.update_check_worker and self.update_check_worker.isRunning():
+            return
+        repo = self.update_repo_edit.text().strip() or updater.DEFAULT_UPDATE_REPO
+        updater._validate_repo(repo)
+        self.check_update_button.setEnabled(False)
+        self.install_update_button.setEnabled(False)
+        self.update_status_label.setText("Đang kiểm tra phiên bản mới từ GitHub...")
+        worker = UpdateCheckWorker(repo, self)
+        worker.finished_check.connect(self._on_update_check_finished)
+        worker.failed.connect(self._on_update_check_failed)
+        self.update_check_worker = worker
+        worker.start()
+
+    def _apply_update_check_result(self, info: dict):
+        self.latest_update_info = info
+        self.update_status_label.setText(info.get("message", ""))
+        notes = info.get("release_notes") or ""
+        if info.get("has_update"):
+            asset_info = info.get("asset_name") or "Chưa có tệp Windows .zip đính kèm"
+            header = f"Phiên bản mới: v{info['latest_version']} ({info.get('release_name', '')})\nTệp cập nhật: {asset_info}\n\n"
+            self.update_notes.setPlainText(header + (notes or "Không có ghi chú phát hành."))
+            self.install_update_button.setEnabled(bool(info.get("download_url")))
+        else:
+            self.update_notes.setPlainText(notes)
+            self.install_update_button.setEnabled(False)
+
+    def _on_update_check_finished(self, info: dict):
+        self.check_update_button.setEnabled(True)
+        self._apply_update_check_result(info)
+
+    def _on_update_check_failed(self, error_text: str):
+        self.check_update_button.setEnabled(True)
+        self.update_status_label.setText(f"Lỗi kiểm tra cập nhật: {error_text}")
+
+    @guarded
+    def download_and_install_update(self):
+        info = self.latest_update_info
+        if not info or not info.get("has_update") or not info.get("download_url"):
+            raise ValueError("Chưa có gói cập nhật hợp lệ để tải.")
+        if self.update_download_worker and self.update_download_worker.isRunning():
+            return
+        dest_dir = self.data_dir / "updates"
+        dest_file = dest_dir / (info.get("asset_name") or f"Kidsroom-{info['latest_version']}-Windows-x64.zip")
+        self.check_update_button.setEnabled(False)
+        self.install_update_button.setEnabled(False)
+        self.update_progress.setValue(0)
+        self.update_progress.setVisible(True)
+        self.update_status_label.setText(f"Đang tải phiên bản v{info['latest_version']}...")
+        worker = UpdateDownloadWorker(info["download_url"], dest_file, self)
+        worker.progress.connect(self._on_update_download_progress)
+        worker.completed.connect(self._on_update_download_completed)
+        worker.failed.connect(self._on_update_download_failed)
+        self.update_download_worker = worker
+        worker.start()
+
+    def _on_update_download_progress(self, downloaded: int, total: int):
+        if total > 0:
+            percent = min(100, int(downloaded * 100 / total))
+            self.update_progress.setRange(0, 100)
+            self.update_progress.setValue(percent)
+            self.update_status_label.setText(
+                f"Đang tải bản cập nhật: {downloaded / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MB ({percent}%)"
+            )
+        else:
+            self.update_progress.setRange(0, 0)
+            self.update_status_label.setText(
+                f"Đang tải bản cập nhật: {downloaded / (1024 * 1024):.1f} MB..."
+            )
+
+    @guarded
+    def _on_update_download_completed(self, saved_path_str: str):
+        self.update_progress.setRange(0, 100)
+        self.update_progress.setValue(100)
+        saved_path = Path(saved_path_str)
+        if updater.current_install_dir() is None:
+            self.check_update_button.setEnabled(True)
+            self.install_update_button.setEnabled(True)
+            self.update_status_label.setText(f"Đã tải xong tệp cập nhật tại: {saved_path}")
+            QMessageBox.information(
+                self,
+                "Đã tải xong bản cập nhật",
+                f"Đã tải bản cập nhật về:\n{saved_path}\n\n"
+                "Vì bạn đang chạy Kidsroom trực tiếp từ mã nguồn Python (chưa đóng gói .exe), "
+                "bạn có thể giải nén tệp này hoặc chạy git pull để cập nhật.",
+            )
+            return
+
+        self.update_status_label.setText("Đang chuẩn bị cài đặt bản cập nhật và khởi động lại...")
+        updater.launch_windows_updater(saved_path, self.data_dir / "updates")
+        QMessageBox.information(
+            self,
+            "Sẵn sàng cập nhật",
+            "Bản cập nhật đã được tải xong. Kidsroom sẽ đóng lại trong giây lát để cập nhật "
+            "và tự động khởi động lại phiên bản mới!",
+        )
+        self.exit_requested = True
+        self.service_timer.stop()
+        if self.parent() and hasattr(self.parent(), "shutdown"):
+            self.parent().shutdown()
+        self.accept()
+
+    def _on_update_download_failed(self, error_text: str):
+        self.update_progress.setVisible(False)
+        self.check_update_button.setEnabled(True)
+        self.install_update_button.setEnabled(bool(self.latest_update_info and self.latest_update_info.get("download_url")))
+        self.update_status_label.setText(f"Tải bản cập nhật thất bại: {error_text}")
+
+    @guarded
+    def open_release_page(self):
+        repo = self.update_repo_edit.text().strip() or updater.DEFAULT_UPDATE_REPO
+        url = (
+            self.latest_update_info.get("release_url")
+            if self.latest_update_info and self.latest_update_info.get("release_url")
+            else f"https://github.com/{repo}/releases"
+        )
+        webbrowser.open(url)
+
+    def build_drive_sync(self, tabs):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        settings = self.store.settings()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        inner = QVBoxLayout(container)
+        inner.setSpacing(14)
+
+        # Section 1: Parent uploads to Google Drive
+        parent_card = QFrame()
+        parent_card.setObjectName("questionCard")
+        parent_layout = QVBoxLayout(parent_card)
+        parent_layout.setContentsMargins(16, 14, 16, 14)
+        p_title = QLabel("1. Trên máy Cha mẹ — Tải dữ liệu lên Google Drive")
+        p_title.setObjectName("sectionTitle")
+        parent_layout.addWidget(p_title)
+
+        p_form = QFormLayout()
+        upload_row = QHBoxLayout()
+        self.sync_upload_target_edit = QLineEdit(settings.get("sync_upload_target", ""))
+        self.sync_upload_target_edit.setPlaceholderText(
+            "URL Google Apps Script (https://script.google.com/macros/s/.../exec) hoặc thư mục Google Drive (ví dụ G:\\My Drive\\Kidsroom)"
+        )
+        upload_row.addWidget(self.sync_upload_target_edit, 1)
+        button("Chọn thư mục Drive...", self.choose_drive_folder, upload_row)
+        p_form.addRow("Đích tải lên Google Drive", upload_row)
+
+        self.sync_upload_secret_edit = QLineEdit(settings.get("sync_upload_secret", ""))
+        self.sync_upload_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.sync_upload_secret_edit.setPlaceholderText("Mã bảo mật ngắn trùng với SECRET_TOKEN trong script (có thể để trống)")
+        p_form.addRow("Mã bảo mật (tùy chọn)", self.sync_upload_secret_edit)
+
+        self.sync_include_api_key = QCheckBox("Đồng bộ kèm Gemini API Key sang máy của con")
+        self.sync_include_api_key.setChecked(True)
+        p_form.addRow(self.sync_include_api_key)
+        parent_layout.addLayout(p_form)
+
+        p_actions = QHBoxLayout()
+        self.upload_drive_button = button("Tải dữ liệu lên Google Drive", self.upload_to_drive_now, p_actions)
+        self.upload_drive_button.setObjectName("primary")
+        button("Xuất tệp JSON thủ công", self.export_sync_file_manual, p_actions)
+        button("Lấy mã Google Apps Script (1 phút)", self.show_apps_script_guide, p_actions)
+        p_actions.addStretch()
+        parent_layout.addLayout(p_actions)
+        inner.addWidget(parent_card)
+
+        # Section 2: Child auto-syncs from Google Drive
+        child_card = QFrame()
+        child_card.setObjectName("questionCard")
+        child_layout = QVBoxLayout(child_card)
+        child_layout.setContentsMargins(16, 14, 16, 14)
+        c_title = QLabel("2. Trên máy của Con — Tự động đồng bộ dữ liệu từ Google Drive")
+        c_title.setObjectName("sectionTitle")
+        child_layout.addWidget(c_title)
+
+        c_form = QFormLayout()
+        self.sync_download_url_edit = QLineEdit(settings.get("sync_download_url", ""))
+        self.sync_download_url_edit.setPlaceholderText(
+            "Dán link chia sẻ Google Drive (https://drive.google.com/file/d/.../view), URL Apps Script, hoặc đường dẫn tệp Drive..."
+        )
+        c_form.addRow("Đường dẫn Google Drive", self.sync_download_url_edit)
+
+        self.auto_sync_checkbox = QCheckBox(
+            "Tự động kiểm tra và cập nhật dữ liệu mới từ Google Drive khi mở máy và định kỳ mỗi 15 phút"
+        )
+        self.auto_sync_checkbox.setChecked(bool(settings.get("auto_sync_enabled", True)))
+        c_form.addRow(self.auto_sync_checkbox)
+        child_layout.addLayout(c_form)
+
+        c_actions = QHBoxLayout()
+        button("Lưu thiết lập đồng bộ", self.save_sync_settings, c_actions)
+        self.sync_now_button = button("Đồng bộ ngay từ Google Drive", self.sync_from_drive_now, c_actions)
+        self.sync_now_button.setObjectName("primary")
+        c_actions.addStretch()
+        child_layout.addLayout(c_actions)
+        inner.addWidget(child_card)
+
+        self.sync_status_label = QLabel()
+        self.sync_status_label.setObjectName("rewardSummary")
+        self.sync_status_label.setWordWrap(True)
+        self._refresh_sync_status_label()
+        inner.addWidget(self.sync_status_label)
+
+        note = QLabel(
+            "Ghi chú đồng bộ:\n"
+            "• Dữ liệu đồng bộ gồm: toàn bộ kho đề bài, toàn bộ bài học AI (và kho câu hỏi + thứ tự Ngẫu nhiên/Thứ tự), "
+            "giới hạn thưởng/ngày, số phút thưởng, số câu đúng AI và Gemini API Key.\n"
+            "• Quá trình đồng bộ KHÔNG xóa thời gian thưởng hiện có hay lịch sử làm bài của con trên máy con."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("hint")
+        inner.addWidget(note)
+        inner.addStretch()
+
+        scroll.setWidget(container)
+        layout.addWidget(scroll)
+        tabs.addTab(page, "Google Drive")
+
+    def _refresh_sync_status_label(self, custom_message: str = ""):
+        if custom_message:
+            self.sync_status_label.setText(custom_message)
+            return
+        last_ts = self.store.get("last_sync_time")
+        if last_ts:
+            from datetime import datetime
+            formatted = datetime.fromtimestamp(last_ts).strftime("%H:%M:%S %d/%m/%Y")
+            self.sync_status_label.setText(f"Lần đồng bộ dữ liệu gần nhất từ Google Drive: {formatted}")
+        else:
+            self.sync_status_label.setText(
+                "Chưa thực hiện đồng bộ từ Google Drive. Cha mẹ có thể tải dữ liệu lên ở mục 1 hoặc dán đường dẫn ở mục 2."
+            )
+
+    def choose_drive_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Chọn thư mục Google Drive trên máy tính (ví dụ G:\\My Drive\\Kidsroom)"
+        )
+        if folder:
+            self.sync_upload_target_edit.setText(folder)
+
+    def show_apps_script_guide(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Hướng dẫn tạo link tải lên Google Drive (1 phút)")
+        dlg.resize(760, 560)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel(
+            "Bước 1: Mở https://script.google.com bằng tài khoản Google của cha mẹ → bấm 'Dự án mới'.\n"
+            "Bước 2: Xóa mã cũ, dán toàn bộ đoạn mã bên dưới vào và bấm Lưu.\n"
+            "Bước 3: Bấm 'Triển khai' (Deploy) → 'Tùy chọn triển khai mới' → chọn loại 'Ứng dụng web' (Web app):\n"
+            "   • Thực thi dưới tư cách: Tôi (Me)\n"
+            "   • Ai có quyền truy cập: Bất kỳ ai (Anyone)\n"
+            "Bước 4: Cấp quyền Google Drive 1 lần → Sao chép URL ứng dụng web dán vào cả máy Cha mẹ và máy Con!"
+        ))
+        code_box = QTextEdit()
+        code_box.setReadOnly(True)
+        code_box.setPlainText(drive_sync.GOOGLE_APPS_SCRIPT_TEMPLATE)
+        v.addWidget(code_box, 1)
+        row = QHBoxLayout()
+        button("Sao chép đoạn mã", lambda: (QApplication.clipboard().setText(drive_sync.GOOGLE_APPS_SCRIPT_TEMPLATE), QMessageBox.information(dlg, "Đã sao chép", "Đã sao chép mã Google Apps Script vào bộ nhớ tạm.")), row).setObjectName("primary")
+        button("Mở script.google.com", lambda: webbrowser.open("https://script.google.com"), row)
+        button("Đóng", dlg.accept, row)
+        v.addLayout(row)
+        dlg.exec()
+
+    @guarded
+    def save_sync_settings(self):
+        self.store.configure({
+            "sync_upload_target": self.sync_upload_target_edit.text().strip(),
+            "sync_upload_secret": self.sync_upload_secret_edit.text().strip(),
+            "sync_download_url": self.sync_download_url_edit.text().strip(),
+            "auto_sync_enabled": self.auto_sync_checkbox.isChecked(),
+        })
+        QMessageBox.information(self, "Đã lưu", "Đã lưu cấu hình đồng bộ Google Drive.")
+
+    @guarded
+    def export_sync_file_manual(self):
+        import json
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Xuất tệp dữ liệu đồng bộ Kidsroom", drive_sync.DEFAULT_SYNC_FILENAME, "JSON (*.json)"
+        )
+        if not path:
+            return
+        bundle = self.store.export_sync_bundle(include_api_key=self.sync_include_api_key.isChecked())
+        Path(path).write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        self._refresh_sync_status_label(f"Đã xuất tệp dữ liệu đồng bộ tại: {path}")
+        QMessageBox.information(
+            self,
+            "Đã xuất tệp đồng bộ",
+            f"Đã lưu dữ liệu tại:\n{path}\n\n"
+            "Cha mẹ hãy tải tệp này lên Google Drive, bật chia sẻ 'Bất kỳ ai có đường liên kết' (Người xem), "
+            "rồi dán đường dẫn chia sẻ vào mục 2 trên máy của con.",
+        )
+
+    @guarded
+    def upload_to_drive_now(self):
+        if self.sync_upload_worker and self.sync_upload_worker.isRunning():
+            return
+        target = self.sync_upload_target_edit.text().strip()
+        secret = self.sync_upload_secret_edit.text().strip()
+        if not target:
+            raise ValueError(
+                "Hãy nhập URL Google Apps Script (bấm nút 'Lấy mã Google Apps Script') "
+                "hoặc chọn thư mục Google Drive trên máy."
+            )
+        self.store.configure({
+            "sync_upload_target": target,
+            "sync_upload_secret": secret,
+        })
+        bundle = self.store.export_sync_bundle(include_api_key=self.sync_include_api_key.isChecked())
+        self.upload_drive_button.setEnabled(False)
+        self._refresh_sync_status_label("Đang tải toàn bộ dữ liệu học tập lên Google Drive...")
+        worker = SyncUploadWorker(bundle, target, secret, self)
+        worker.completed.connect(self._on_drive_upload_completed)
+        worker.failed.connect(self._on_drive_upload_failed)
+        self.sync_upload_worker = worker
+        worker.start()
+
+    def _on_drive_upload_completed(self, result: dict):
+        self.upload_drive_button.setEnabled(True)
+        share_url = result.get("share_url", "")
+        self._refresh_sync_status_label(result.get("message", "Đã tải dữ liệu lên Google Drive thành công!"))
+        if share_url:
+            QApplication.clipboard().setText(share_url)
+        QMessageBox.information(
+            self,
+            "Đã tải lên Google Drive",
+            result.get("message", "Thành công!")
+            + ("\n\n(Đã tự động sao chép đường dẫn vào bộ nhớ tạm để cha mẹ dán sang máy của con)." if share_url else ""),
+        )
+
+    def _on_drive_upload_failed(self, error_text: str):
+        self.upload_drive_button.setEnabled(True)
+        self._refresh_sync_status_label(f"Tải lên Google Drive thất bại: {error_text}")
+        QMessageBox.warning(self, "Lỗi tải lên Google Drive", error_text)
+
+    @guarded
+    def sync_from_drive_now(self):
+        if self.sync_download_worker and self.sync_download_worker.isRunning():
+            return
+        source = self.sync_download_url_edit.text().strip()
+        if not source:
+            raise ValueError("Hãy dán đường dẫn Google Drive chứa tệp dữ liệu đồng bộ vào ô 'Đường dẫn Google Drive'.")
+        self.store.configure({
+            "sync_download_url": source,
+            "auto_sync_enabled": self.auto_sync_checkbox.isChecked(),
+        })
+        self.sync_now_button.setEnabled(False)
+        self._refresh_sync_status_label("Đang tải và đồng bộ dữ liệu mới từ Google Drive...")
+        worker = SyncDownloadWorker(source, self)
+        worker.completed.connect(self._on_drive_download_completed)
+        worker.failed.connect(self._on_drive_download_failed)
+        self.sync_download_worker = worker
+        worker.start()
+
+    @guarded
+    def _on_drive_download_completed(self, bundle: dict):
+        self.sync_now_button.setEnabled(True)
+        result = self.store.apply_sync_bundle(bundle, force=True)
+        self.refresh_exercises()
+        self.refresh_ai_lessons()
+        self.refresh_reward_summary()
+        settings = self.store.settings()
+        self.daily_reward_limit.setValue(settings["daily_reward_limit"])
+        if settings["reward_minutes"] is not None:
+            self.reward_minutes.setValue(settings["reward_minutes"])
+        self.gemini_api_key.setText(settings.get("gemini_api_key", ""))
+        self.ai_target_questions.setValue(settings.get("ai_target_questions", 10))
+        self._refresh_sync_status_label(result["message"])
+        QMessageBox.information(self, "Đã đồng bộ dữ liệu", result["message"])
+
+    def _on_drive_download_failed(self, error_text: str):
+        self.sync_now_button.setEnabled(True)
+        self._refresh_sync_status_label(f"Lỗi đồng bộ Google Drive: {error_text}")
+        QMessageBox.warning(self, "Không thể đồng bộ", error_text)
+
+    def closeEvent(self, event):
+        if self.update_check_worker and self.update_check_worker.isRunning():
+            self.update_check_worker.wait(2000)
+        if self.update_download_worker and self.update_download_worker.isRunning():
+            self.update_download_worker.wait(2000)
+        if self.sync_upload_worker and self.sync_upload_worker.isRunning():
+            self.sync_upload_worker.wait(2000)
+        if self.sync_download_worker and self.sync_download_worker.isRunning():
+            self.sync_download_worker.wait(2000)
+        super().closeEvent(event)
 
     def refresh_pending(self):
         self.submissions = self.store.pending()

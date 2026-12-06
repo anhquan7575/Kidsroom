@@ -120,3 +120,31 @@ def bring_app_to_front() -> bool:
     except Exception:
         pass
     return False
+
+
+def open_url_in_browser(url: str) -> bool:
+    """Open an update APK download link or GitHub Release page using Android browser/downloader."""
+    if not url:
+        return False
+    if is_android():
+        try:
+            from jnius import autoclass
+
+            Intent = autoclass("android.content.Intent")
+            Uri = autoclass("android.net.Uri")
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            activity = PythonActivity.mActivity
+            if activity is not None:
+                stop_android_kiosk_lock()
+                intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                activity.startActivity(intent)
+                return True
+        except Exception:
+            return False
+    try:
+        import webbrowser
+
+        return bool(webbrowser.open(url))
+    except Exception:
+        return False

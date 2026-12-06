@@ -224,11 +224,85 @@ def run_kivy_app():
     from kivy.uix.label import Label
     from kivy.uix.popup import Popup
     from kivy.uix.scrollview import ScrollView
-    from kivy.uix.spinner import Spinner
+    from kivy.uix.spinner import Spinner, SpinnerOption
     from kivy.uix.tabbedpanel import TabbedPanel, TabbedPanelItem
     from kivy.uix.textinput import TextInput
 
     Window.clearcolor = (0.06, 0.08, 0.13, 1)
+
+    class WrappedSpinnerOption(SpinnerOption):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.background_normal = ""
+            self.background_color = (0.14, 0.19, 0.29, 1)
+            self.color = (0.95, 0.97, 1, 1)
+            self.halign = "left"
+            self.valign = "middle"
+            self.size_hint_y = None
+            self.height = dp(48)
+            self.bind(
+                width=lambda inst, val: setattr(inst, "text_size", (max(dp(40), val - dp(24)), None)),
+                texture_size=lambda inst, val: setattr(inst, "height", max(dp(48), val[1] + dp(20))),
+            )
+
+    class WrappedSpinner(Spinner):
+        def __init__(self, **kwargs):
+            kwargs.setdefault("option_cls", WrappedSpinnerOption)
+            super().__init__(**kwargs)
+            self.background_normal = ""
+            self.background_color = (0.16, 0.22, 0.33, 1)
+            self.color = (0.95, 0.97, 1, 1)
+            self.halign = "left"
+            self.valign = "middle"
+            self.bind(
+                width=lambda inst, val: setattr(inst, "text_size", (max(dp(40), val - dp(24)), None)),
+                texture_size=lambda inst, val: setattr(inst, "height", max(dp(46), val[1] + dp(18)))
+                if self.size_hint_y is None else None,
+            )
+
+    class ChoiceSelector(GridLayout):
+        """Stacked multi-line tappable cards for multiple-choice questions — never clips long text."""
+
+        def __init__(self, choices: list[str], **kwargs):
+            super().__init__(cols=1, spacing=dp(6), size_hint_y=None, **kwargs)
+            self.bind(minimum_height=self.setter("height"))
+            self.choices = list(choices)
+            self.selected_index = -1
+            self._buttons: list[Button] = []
+            for idx, choice_text in enumerate(self.choices):
+                btn = Button(
+                    text=f"○  {choice_text}",
+                    size_hint_y=None,
+                    height=dp(48),
+                    background_normal="",
+                    background_color=(0.12, 0.16, 0.25, 1),
+                    color=(0.94, 0.96, 1, 1),
+                    halign="left",
+                    valign="middle",
+                )
+                btn.bind(
+                    width=lambda inst, val: setattr(inst, "text_size", (max(dp(40), val - dp(26)), None)),
+                    texture_size=lambda inst, val: setattr(inst, "height", max(dp(48), val[1] + dp(20))),
+                    on_release=lambda _, i=idx: self.select(i),
+                )
+                self._buttons.append(btn)
+                self.add_widget(btn)
+
+        def select(self, index: int):
+            self.selected_index = index
+            for idx, btn in enumerate(self._buttons):
+                if idx == index:
+                    btn.text = f"●  {self.choices[idx]}"
+                    btn.background_color = (0.36, 0.30, 0.80, 1)
+                    btn.bold = True
+                else:
+                    btn.text = f"○  {self.choices[idx]}"
+                    btn.background_color = (0.12, 0.16, 0.25, 1)
+                    btn.bold = False
+
+        def set_disabled(self, disabled: bool):
+            for btn in self._buttons:
+                btn.disabled = disabled
 
     def make_btn(text: str, callback, *, primary=False, danger=False, warn=False, height=dp(46)):
         if primary:
@@ -590,7 +664,8 @@ def run_kivy_app():
                     valign="middle",
                 )
                 btn.bind(
-                    width=lambda inst, val: setattr(inst, "text_size", (val - dp(24), None)),
+                    width=lambda inst, val: setattr(inst, "text_size", (max(dp(40), val - dp(24)), None)),
+                    texture_size=lambda inst, val: setattr(inst, "height", max(dp(64), val[1] + dp(22))),
                     on_release=lambda _, eid=ex["id"]: self._select_exercise(eid),
                 )
                 self.mission_grid.add_widget(btn)
@@ -699,14 +774,9 @@ def run_kivy_app():
                     )
                 )
                 if q["kind"] == "choice":
-                    sp = Spinner(
-                        text="— Chọn đáp án —",
-                        values=list(q["choices"]),
-                        size_hint_y=None,
-                        height=dp(44),
-                    )
-                    q_list.add_widget(sp)
-                    answer_widgets.append(("choice", sp, q["choices"]))
+                    selector = ChoiceSelector(list(q["choices"]))
+                    q_list.add_widget(selector)
+                    answer_widgets.append(("choice", selector, q["choices"]))
                 elif q["kind"] == "short":
                     ti_row, ti = make_vn_input_row(
                         "Nhập câu trả lời (gõ Telex: aa=â, dd=đ, s/f/r/x/j)...",
@@ -734,7 +804,7 @@ def run_kivy_app():
                 answers = []
                 for kind, widget, choices in answer_widgets:
                     if kind == "choice":
-                        answers.append(choices.index(widget.text) if widget.text in choices else -1)
+                        answers.append(widget.selected_index)
                     else:
                         answers.append(widget.text)
                 try:
@@ -832,7 +902,7 @@ def run_kivy_app():
                 return
 
             box = BoxLayout(orientation="vertical", padding=dp(12), spacing=dp(10))
-            top_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
+            top_row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(8))
 
             lesson_map = {}
             spinner_values = []
@@ -849,21 +919,28 @@ def run_kivy_app():
             first_label = next(
                 lbl for lbl, l in lesson_map.items() if l["id"] == available_lessons[0]["id"]
             )
-            lesson_spinner = Spinner(text=first_label, values=spinner_values)
+            lesson_spinner = WrappedSpinner(text=first_label, values=spinner_values)
             top_row.add_widget(lesson_spinner)
 
             banner_lbl = make_wrapped_label("", bold=True, color=(0.64, 0.94, 0.86, 1))
             prompt_lbl = make_wrapped_label("", font_size="16sp", bold=True, color=(1, 0.74, 0.35, 1))
-            choice_spinner = Spinner(text="— Chọn đáp án —", values=[], size_hint_y=None, height=dp(44))
             short_row, short_input = make_vn_input_row(
                 "Nhập đáp án của em (hỗ trợ Telex tiếng Việt)...",
                 multiline=False,
                 height=dp(46),
                 dialog_title="Nhập câu trả lời",
             )
-            answer_holder = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(50))
+            answer_holder = GridLayout(cols=1, spacing=dp(8), size_hint_y=None)
+            answer_holder.bind(minimum_height=answer_holder.setter("height"))
 
-            feedback_scroll = ScrollView()
+            question_scroll = ScrollView(size_hint_y=0.58)
+            question_container = GridLayout(cols=1, spacing=dp(10), size_hint_y=None, padding=dp(4))
+            question_container.bind(minimum_height=question_container.setter("height"))
+            question_container.add_widget(prompt_lbl)
+            question_container.add_widget(answer_holder)
+            question_scroll.add_widget(question_container)
+
+            feedback_scroll = ScrollView(size_hint_y=0.42)
             feedback_lbl = make_wrapped_label(
                 "Sau khi em kiểm tra đáp án, Gia sư AI sẽ giải thích chi tiết tại đây."
             )
@@ -871,6 +948,7 @@ def run_kivy_app():
 
             popup = Popup(title="Học bài với Gia sư AI (Gemini)", content=box, size_hint=(0.96, 0.95))
             awaiting_next = {"value": False}
+            active_choice_selector = {"widget": None}
 
             def render_current_question():
                 lesson = self.controller.active_ai_lesson
@@ -885,15 +963,16 @@ def run_kivy_app():
                     f"{self.controller.ai_target_count}):\n{q['prompt']}"
                 )
                 answer_holder.clear_widgets()
+                active_choice_selector["widget"] = None
                 if q["kind"] == "choice":
-                    choice_spinner.text = "— Chọn đáp án —"
-                    choice_spinner.values = list(q["choices"])
-                    choice_spinner.disabled = False
-                    answer_holder.add_widget(choice_spinner)
+                    selector = ChoiceSelector(list(q["choices"]))
+                    active_choice_selector["widget"] = selector
+                    answer_holder.add_widget(selector)
                 else:
                     short_input.text = ""
                     short_input.disabled = False
                     answer_holder.add_widget(short_row)
+                question_scroll.scroll_y = 1
                 awaiting_next["value"] = False
                 check_btn.text = "Kiểm tra đáp án"
 
@@ -908,7 +987,7 @@ def run_kivy_app():
                 except ValueError as err:
                     self.show_alert("Bài học đã khóa trong vòng này", str(err))
 
-            start_lesson_btn = make_btn("Chọn bài", load_chosen_lesson, primary=True)
+            start_lesson_btn = make_btn("Chọn bài", load_chosen_lesson, primary=True, height=dp(52))
             start_lesson_btn.size_hint_x = None
             start_lesson_btn.width = dp(105)
             top_row.add_widget(start_lesson_btn)
@@ -926,7 +1005,8 @@ def run_kivy_app():
                 if not q:
                     return
                 if q["kind"] == "choice":
-                    ans = q["choices"].index(choice_spinner.text) if choice_spinner.text in q["choices"] else -1
+                    sel = active_choice_selector["widget"]
+                    ans = sel.selected_index if sel is not None else -1
                 else:
                     ans = short_input.text
                 try:
@@ -935,7 +1015,8 @@ def run_kivy_app():
                     self.show_alert("Chưa nhập đáp án", str(err))
                     return
 
-                choice_spinner.disabled = True
+                if active_choice_selector["widget"] is not None:
+                    active_choice_selector["widget"].set_disabled(True)
                 short_input.disabled = True
                 if result["correct"]:
                     feedback_lbl.text = (
@@ -960,8 +1041,7 @@ def run_kivy_app():
 
             box.add_widget(top_row)
             box.add_widget(banner_lbl)
-            box.add_widget(prompt_lbl)
-            box.add_widget(answer_holder)
+            box.add_widget(question_scroll)
             box.add_widget(make_wrapped_label("Lời giảng của Gia sư AI:", bold=True))
             box.add_widget(feedback_scroll)
 
@@ -1064,7 +1144,7 @@ def run_kivy_app():
             model_row = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(6))
             model_ids = [m[0] for m in ai_tutor.GEMINI_MODELS]
             cur_model = settings.get("gemini_model", ai_tutor.DEFAULT_GEMINI_MODEL)
-            model_sp = Spinner(text=cur_model if cur_model in model_ids else ai_tutor.DEFAULT_GEMINI_MODEL, values=model_ids)
+            model_sp = WrappedSpinner(text=cur_model if cur_model in model_ids else ai_tutor.DEFAULT_GEMINI_MODEL, values=model_ids)
             target_in = TextInput(
                 text=str(settings.get("ai_target_questions", 10)),
                 multiline=False,

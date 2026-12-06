@@ -4,7 +4,7 @@ package.name = kidsroom
 package.domain = org.kidsroom
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,json,txt,md
-version = 0.2.5
+version = 0.2.6
 
 # Pure Python + Kivy + SQLite3 + PyJNIus for Android LockTask/Intents
 # Pin python3==3.11.6 and hostpython3==3.11.6 so Cython 0.29.x / Kivy 2.3.0 C-API compiles cleanly

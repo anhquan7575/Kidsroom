@@ -175,3 +175,78 @@ def open_url_in_browser(url: str) -> bool:
         return bool(webbrowser.open(url))
     except Exception:
         return False
+
+
+_NATIVE_DIALOG_REFS: list = []
+
+
+def open_native_android_text_input(
+    title: str,
+    initial_text: str,
+    on_submit,
+    *,
+    multiline: bool = False,
+) -> bool:
+    """
+    Open a genuine Android AlertDialog with android.widget.EditText on the Android UI thread.
+    This guarantees 100% native Gboard / Laban Key / Samsung Keyboard Vietnamese IME support.
+    Returns True if launched on Android, False on non-Android platforms.
+    """
+    if not is_android():
+        return False
+    try:
+        from android.runnable import run_on_ui_thread
+        from jnius import PythonJavaClass, autoclass, java_method
+        from kivy.clock import Clock
+
+        PythonActivity = autoclass("org.kivy.android.PythonActivity")
+        AlertDialogBuilder = autoclass("android.app.AlertDialog$Builder")
+        EditText = autoclass("android.widget.EditText")
+        InputType = autoclass("android.text.InputType")
+
+        class _OkListener(PythonJavaClass):
+            __javainterfaces__ = ["android/content/DialogInterface$OnClickListener"]
+
+            def __init__(self, edit_widget):
+                super().__init__()
+                self.edit_widget = edit_widget
+
+            @java_method("(Landroid/content/DialogInterface;I)V")
+            def onClick(self, dialog, which):
+                text_val = str(self.edit_widget.getText().toString())
+                Clock.schedule_once(lambda *_: on_submit(text_val), 0)
+
+        @run_on_ui_thread
+        def _show():
+            activity = PythonActivity.mActivity
+            if activity is None:
+                return
+            edit = EditText(activity)
+            edit.setText(initial_text or "")
+            edit.setSelection(len(initial_text or ""))
+            if multiline:
+                edit.setInputType(
+                    InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                    | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                )
+                edit.setMinLines(3)
+            else:
+                edit.setInputType(
+                    InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                )
+            ok_listener = _OkListener(edit)
+            _NATIVE_DIALOG_REFS.clear()
+            _NATIVE_DIALOG_REFS.append((edit, ok_listener))
+            builder = AlertDialogBuilder(activity)
+            builder.setTitle(title or "Nhập tiếng Việt")
+            builder.setView(edit)
+            builder.setPositiveButton("Đồng ý", ok_listener)
+            builder.setNegativeButton("Hủy", None)
+            dialog = builder.create()
+            dialog.show()
+
+        _show()
+        return True
+    except Exception:
+        return False

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kidsroom-android"
-version = "0.2.1"
+version = "0.2.2"
 description = "Android mobile learning and screen-time companion for families (Kivy + Gemini AI Tutor)"
 requires-python = ">=3.11"
 dependencies = [

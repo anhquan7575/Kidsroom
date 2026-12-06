@@ -4,9 +4,12 @@ import json
 import random
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
-from kidsroom_android import __version__ as APP_VERSION, ai_tutor, drive_sync, platform_android, updater
+from kidsroom_android import (
+    __version__ as APP_VERSION, ai_tutor, drive_sync, platform_android, updater, vietnamese_ime,
+)
 from kidsroom_android.ai_tutor import BUNDLED_AI_LESSONS
 from kidsroom_android.core import MAX_EXERCISE_ATTEMPTS, Store, validate_questions
 from kidsroom_android.exams import BUNDLED_EXAMS
@@ -247,6 +250,74 @@ def run_kivy_app():
         )
         btn.bind(on_release=lambda *_: callback())
         return btn
+
+    class VietnameseTextInput(TextInput):
+        """TextInput with built-in Vietnamese Telex support for Android SDL2 & Bluetooth keyboards."""
+
+        def __init__(self, *, telex_enabled: bool = True, **kwargs):
+            kwargs.setdefault("input_type", "text")
+            kwargs.setdefault("keyboard_suggestions", True)
+            super().__init__(**kwargs)
+            self.telex_enabled = telex_enabled
+
+        def insert_text(self, substring, from_undo=False):
+            if not from_undo and self.telex_enabled and not self.password and substring:
+                cidx = self.cursor_index()
+                prefix = self.text[:cidx]
+                suffix = self.text[cidx:]
+                new_prefix = vietnamese_ime.apply_telex_to_text(prefix, substring)
+                if new_prefix != prefix + substring:
+                    self.text = new_prefix + suffix
+                    self.cursor = self.get_cursor_from_index(len(new_prefix))
+                    return
+                substring = unicodedata.normalize("NFC", substring)
+            return super().insert_text(substring, from_undo=from_undo)
+
+    def make_vn_input_row(
+        hint_text: str,
+        *,
+        multiline: bool = False,
+        height=dp(46),
+        dialog_title: str = "Nhập tiếng Việt",
+    ):
+        row = BoxLayout(size_hint_y=None, height=height, spacing=dp(6))
+        ti = VietnameseTextInput(
+            multiline=multiline,
+            hint_text=hint_text,
+            size_hint_y=None,
+            height=height,
+            telex_enabled=True,
+        )
+        row.add_widget(ti)
+
+        mode_btn = make_btn("VN", lambda: None, height=height)
+        mode_btn.size_hint_x = None
+        mode_btn.width = dp(52)
+
+        def toggle_telex():
+            ti.telex_enabled = not ti.telex_enabled
+            mode_btn.text = "VN" if ti.telex_enabled else "EN"
+            mode_btn.background_color = (0.40, 0.34, 0.85, 1) if ti.telex_enabled else (0.16, 0.22, 0.33, 1)
+
+        mode_btn.background_color = (0.40, 0.34, 0.85, 1)
+        mode_btn.bind(on_release=lambda *_: toggle_telex())
+        row.add_widget(mode_btn)
+
+        def open_native_kb():
+            platform_android.open_native_android_text_input(
+                dialog_title,
+                ti.text,
+                lambda val: setattr(ti, "text", unicodedata.normalize("NFC", val)),
+                multiline=multiline,
+            )
+
+        if platform_android.is_android():
+            native_btn = make_btn("Gõ", open_native_kb, height=height)
+            native_btn.size_hint_x = None
+            native_btn.width = dp(52)
+            row.add_widget(native_btn)
+
+        return row, ti
 
     def make_wrapped_label(text: str, *, font_size="15sp", bold=False, color=(0.93, 0.95, 1, 1)):
         lbl = Label(
@@ -636,22 +707,22 @@ def run_kivy_app():
                     q_list.add_widget(sp)
                     answer_widgets.append(("choice", sp, q["choices"]))
                 elif q["kind"] == "short":
-                    ti = TextInput(
+                    ti_row, ti = make_vn_input_row(
+                        "Nhập câu trả lời (gõ Telex: aa=â, dd=đ, s/f/r/x/j)...",
                         multiline=False,
-                        hint_text="Nhập câu trả lời của em...",
-                        size_hint_y=None,
-                        height=dp(44),
+                        height=dp(46),
+                        dialog_title=f"Trả lời Câu {idx + 1}",
                     )
-                    q_list.add_widget(ti)
+                    q_list.add_widget(ti_row)
                     answer_widgets.append(("short", ti, None))
                 else:
-                    ti = TextInput(
+                    ti_row, ti = make_vn_input_row(
+                        "Trình bày bài làm tự luận (hỗ trợ gõ Telex tiếng Việt)...",
                         multiline=True,
-                        hint_text="Trình bày bài làm tự luận của em...",
-                        size_hint_y=None,
-                        height=dp(100),
+                        height=dp(104),
+                        dialog_title=f"Bài làm Tự luận Câu {idx + 1}",
                     )
-                    q_list.add_widget(ti)
+                    q_list.add_widget(ti_row)
                     answer_widgets.append(("essay", ti, None))
 
             scroll.add_widget(q_list)
@@ -699,15 +770,29 @@ def run_kivy_app():
             box = BoxLayout(orientation="vertical", padding=dp(14), spacing=dp(10))
             progress_lbl = make_wrapped_label(f"Tiến độ gõ phím: 0 / {target_rounds} câu chính xác", bold=True)
             sample_lbl = make_wrapped_label(f"Hãy gõ chính xác câu sau:\n\n{state['current']}", font_size="17sp", color=(1, 0.75, 0.35, 1))
-            input_box = TextInput(multiline=False, hint_text="Gõ lại câu mẫu tại đây...", size_hint_y=None, height=dp(48))
+            hint_telex = make_wrapped_label(
+                "Hỗ trợ gõ tiếng Việt kiểu Telex (aa=â, ee=ê, oo=ô, aw=ă, ow=ơ, uw=ư, dd=đ; dấu: s, f, r, x, j). "
+                "Hoặc bấm nút 'Gõ' bên phải để nhập bằng bàn phím Android gốc.",
+                font_size="12sp",
+                color=(0.72, 0.77, 0.86, 1),
+            )
+            input_row, input_box = make_vn_input_row(
+                "Gõ lại câu mẫu tiếng Việt tại đây...",
+                multiline=False,
+                height=dp(48),
+                dialog_title="Luyện gõ tiếng Việt",
+            )
             box.add_widget(progress_lbl)
             box.add_widget(sample_lbl)
-            box.add_widget(input_box)
+            box.add_widget(hint_telex)
+            box.add_widget(input_row)
 
-            popup = Popup(title="Luyện gõ phím trên Android", content=box, size_hint=(0.94, 0.72))
+            popup = Popup(title="Luyện gõ phím trên Android", content=box, size_hint=(0.94, 0.78))
 
             def check_typing():
-                if input_box.text.strip() == state["current"]:
+                typed_norm = " ".join(unicodedata.normalize("NFC", input_box.text).split())
+                target_norm = " ".join(unicodedata.normalize("NFC", state["current"]).split())
+                if typed_norm == target_norm:
                     state["done"] += 1
                     if state["done"] >= target_rounds:
                         try:
@@ -769,8 +854,13 @@ def run_kivy_app():
             banner_lbl = make_wrapped_label("", bold=True, color=(0.64, 0.94, 0.86, 1))
             prompt_lbl = make_wrapped_label("", font_size="16sp", bold=True, color=(1, 0.74, 0.35, 1))
             choice_spinner = Spinner(text="— Chọn đáp án —", values=[], size_hint_y=None, height=dp(44))
-            short_input = TextInput(multiline=False, hint_text="Nhập đáp án của em...", size_hint_y=None, height=dp(44))
-            answer_holder = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(48))
+            short_row, short_input = make_vn_input_row(
+                "Nhập đáp án của em (hỗ trợ Telex tiếng Việt)...",
+                multiline=False,
+                height=dp(46),
+                dialog_title="Nhập câu trả lời",
+            )
+            answer_holder = BoxLayout(orientation="vertical", size_hint_y=None, height=dp(50))
 
             feedback_scroll = ScrollView()
             feedback_lbl = make_wrapped_label(
@@ -802,7 +892,7 @@ def run_kivy_app():
                 else:
                     short_input.text = ""
                     short_input.disabled = False
-                    answer_holder.add_widget(short_input)
+                    answer_holder.add_widget(short_row)
                 awaiting_next["value"] = False
                 check_btn.text = "Kiểm tra đáp án"
 

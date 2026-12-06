@@ -190,6 +190,25 @@ class AndroidKidsroomTests(unittest.TestCase):
         finally:
             child_store.close()
 
+    def test_vietnamese_telex_ime_handles_sentences_and_undo(self):
+        from kidsroom_android.vietnamese_ime import apply_telex_to_text
+
+        def type_telex(seq: str) -> str:
+            out = ""
+            for ch in seq:
+                out = apply_telex_to_text(out, ch)
+            return out
+
+        self.assertEqual(type_telex("Hocj taapj mooix ngayf giups em khams phas thees giowis roongj lowns."), "Học tập mỗi ngày giúp em khám phá thế giới rộng lớn.")
+        self.assertEqual(type_telex("Tieengs Vieetj"), "Tiếng Việt")
+        self.assertEqual(type_telex("Soos nguyeen toos laf soos tuwj nhieen lowns hown 1 chir cos hai uowcs"), "Số nguyên tố là số tự nhiên lớn hơn 1 chỉ có hai ước")
+        self.assertEqual(type_telex("Dieenj tichs hinhf chuwx nhaatj bawngf chieeuf daif nhaan vowis chieeuf roongj cungf ddown vij ddo."), "Diện tích hình chữ nhật bằng chiều dài nhân với chiều rộng cùng đơn vị đo.")
+        self.assertEqual(type_telex("Muoons nhaan hai luyx thuwaf cungf cow soos ta giuwx nguyeen"), "Muốn nhân hai lũy thừa cùng cơ số ta giữ nguyên")
+        self.assertEqual(type_telex("x = 5"), "x = 5")
+        # Double tone key undoes tone and inserts literal letter
+        self.assertEqual(type_telex("bass"), "bas")
+        self.assertEqual(type_telex("ddoongf booj"), "đồng bộ")
+
 
 if __name__ == "__main__":
     unittest.main()

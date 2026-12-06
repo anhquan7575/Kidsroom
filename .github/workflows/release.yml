@@ -104,8 +104,26 @@ jobs:
         working-directory: android_kidsroom
         env:
           APP_ANDROID_ACCEPT_SDK_LICENSE: "1"
+          ANDROID_USER_HOME: /home/runner/.android
         run: |
           yes | buildozer android debug
+
+      - name: Sign APK with persistent keystore and verify
+        working-directory: android_kidsroom
+        run: |
+          if [ -f ~/.android/debug.keystore ]; then
+            APKSIGNER=$(find ~/.buildozer/android/platform/android-sdk/build-tools /usr/local/lib/android/sdk/build-tools -name apksigner 2>/dev/null | sort -V | tail -n 1)
+            echo "Using apksigner: $APKSIGNER"
+            for apk in bin/*.apk; do
+              "$APKSIGNER" sign \
+                --ks ~/.android/debug.keystore \
+                --ks-pass pass:android \
+                --ks-key-alias androiddebugkey \
+                --key-pass pass:android \
+                "$apk"
+              "$APKSIGNER" verify --print-certs "$apk"
+            done
+          fi
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from kidsroom_android.core import normalize_answer, normalize_superscripts_in_exam, replace_superscripts
+from kidsroom_android.platform_android import create_ssl_context
 
 
 GEMINI_MODELS = [
@@ -516,7 +516,7 @@ def call_gemini_api(
         payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    context = ssl.create_default_context()
+    context = create_ssl_context()
 
     def _send(target_model: str) -> dict:
         url = (

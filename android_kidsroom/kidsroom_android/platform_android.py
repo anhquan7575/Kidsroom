@@ -1,8 +1,35 @@
 from __future__ import annotations
 
 import os
+import ssl
 import sys
 from pathlib import Path
+
+
+def configure_ssl_certificates() -> str | None:
+    """Point OpenSSL on Android to certifi's CA bundle instead of missing Linux /etc/ssl paths."""
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            os.environ["SSL_CERT_FILE"] = cafile
+            os.environ["REQUESTS_CA_BUNDLE"] = cafile
+            return cafile
+    except Exception:
+        pass
+    return None
+
+
+def create_ssl_context() -> ssl.SSLContext:
+    """Return a verified SSLContext backed by certifi's CA bundle or Android's system CA store."""
+    cafile = configure_ssl_certificates()
+    if cafile:
+        return ssl.create_default_context(cafile=cafile)
+    android_cacerts = Path("/system/etc/security/cacerts")
+    if android_cacerts.is_dir():
+        return ssl.create_default_context(capath=str(android_cacerts))
+    return ssl.create_default_context()
 
 
 def is_android() -> bool:

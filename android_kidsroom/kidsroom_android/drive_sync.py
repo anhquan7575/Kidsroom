@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from kidsroom_android.platform_android import create_ssl_context
 
 
 SYNC_SCHEMA_VERSION = 1
@@ -138,7 +139,7 @@ def _http_get_text(url: str, timeout: int = 25) -> str:
         headers={"User-Agent": USER_AGENT, "Accept": "application/json, text/plain, */*"},
         method="GET",
     )
-    context = ssl.create_default_context()
+    context = create_ssl_context()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             return response.read().decode("utf-8", errors="replace")
@@ -250,7 +251,7 @@ def upload_sync_bundle_to_drive(
         headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": USER_AGENT},
         method="POST",
     )
-    context = ssl.create_default_context()
+    context = create_ssl_context()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             resp_text = response.read().decode("utf-8", errors="replace")

@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import json
 import re
-import ssl
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 from kidsroom_android import __version__ as APP_VERSION
+from kidsroom_android.platform_android import create_ssl_context
 
 
 DEFAULT_UPDATE_REPO = "anhquan7575/Kidsroom"
@@ -66,7 +66,7 @@ def check_for_update(
         },
         method="GET",
     )
-    context = ssl.create_default_context()
+    context = create_ssl_context()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             release = json.loads(response.read().decode("utf-8"))
@@ -136,7 +136,7 @@ def download_apk(
         headers={"User-Agent": USER_AGENT},
         method="GET",
     )
-    context = ssl.create_default_context()
+    context = create_ssl_context()
     try:
         with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
             total = int(response.headers.get("Content-Length") or 0)

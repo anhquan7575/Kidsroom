@@ -111,11 +111,14 @@ class AndroidKidsroomTests(unittest.TestCase):
         self.assertEqual(self.store.reward_time(self.now + 10), 35 * 60)
 
     def test_platform_android_fallbacks_on_non_android(self):
+        import ssl
         self.assertFalse(platform_android.is_android())
         self.assertFalse(platform_android.start_android_kiosk_lock())
         self.assertFalse(platform_android.stop_android_kiosk_lock())
         self.assertFalse(platform_android.open_android_home_screen())
         self.assertFalse(platform_android.bring_app_to_front())
+        ctx = platform_android.create_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
 
     def test_android_updater_check_and_controller_integration(self):
         import io

@@ -125,5 +125,6 @@ jobs:
           TAG_NAME: ${{ inputs.tag || github.ref_name }}
         run: |
           gh release create "$TAG_NAME" release-assets/* \
+            --repo "${{ github.repository }}" \
             --title "Kidsroom $TAG_NAME" \
             --generate-notes

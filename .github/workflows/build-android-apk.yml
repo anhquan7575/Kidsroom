@@ -56,6 +56,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "cython==0.29.36" "setuptools<70" wheel buildozer
 
+      - name: Restore persistent Android signing keystore
+        if: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 != '' }}
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          printf '%s' "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+          keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey
+
       - name: Build Android APK with Buildozer
         working-directory: android_kidsroom
         env:
